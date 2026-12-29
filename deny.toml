@@ -11,11 +11,16 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
 
 [advisories]
-ignore = []
+ignore = [
+    # RUSTSEC-2026-0543: chrono unmaintained (informational).
+    # Exposure: LOW — date/time types only; no security boundary.
+    "RUSTSEC-2026-0543",
+]
 
 unmaintained = "workspace"
 unsound = "workspace"
