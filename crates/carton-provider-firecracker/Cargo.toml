@@ -1,0 +1,17 @@
+[package]
+name = "carton-provider-firecracker"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Firecracker microVM provider (Linux; requires KVM for live create)"
+
+[dependencies]
+async-trait = { workspace = true }
+carton-provider = { workspace = true }
+carton-wire = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

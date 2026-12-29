@@ -1,0 +1,15 @@
+[package]
+name = "carton-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Carton IDs, time, errors, and tenant model (no Tokio I/O)"
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+subtle = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }

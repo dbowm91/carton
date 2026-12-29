@@ -1,0 +1,302 @@
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use carton_artifact::register_stub;
+use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
+use carton_provider::CreateContext;
+use carton_scheduler::place_instance;
+use carton_store::{ArtifactRecord, InstanceRecord, RunRecord, SessionRecord, Store};
+use carton_wire::{
+    ArtifactResponse, CreateInstanceRequest, CreateRunRequest, CreateSessionRequest,
+    InstanceResponse, InstanceStatus, RegisterArtifactRequest, RunResponse, RunStatus,
+    SessionResponse, SessionStatus,
+};
+use tower_http::trace::TraceLayer;
+
+use crate::auth::verify_api_key;
+use crate::state::ControllerState;
+
+pub fn build_router(state: ControllerState) -> Router {
+    Router::new()
+        .route("/v1/artifacts", post(create_artifact))
+        .route("/v1/artifacts/{id}", get(get_artifact))
+        .route("/v1/instances", post(create_instance))
+        .route("/v1/instances/{id}", get(get_instance))
+        .route("/v1/instances/{id}/stop", post(stop_instance))
+        .route("/v1/instances/{id}", delete(delete_instance))
+        .route("/v1/runs", post(create_run))
+        .route("/v1/runs/{id}", get(get_run))
+        .route("/v1/sessions", post(create_session))
+        .route("/v1/sessions/{id}", get(get_session))
+        .route("/v1/sessions/{id}", delete(delete_session))
+        .route("/v1/events", get(events_stub))
+        .route("/health", get(|| async { "ok" }))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn require_auth(
+    State(state): State<ControllerState>,
+    headers: &HeaderMap,
+) -> Result<(), StatusCode> {
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if verify_api_key(provided, &state.api_key) {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn create_artifact(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Json(body): Json<RegisterArtifactRequest>,
+) -> Result<Json<ArtifactResponse>, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    let resp = register_stub(body);
+    state
+        .store
+        .insert_artifact(ArtifactRecord(resp.clone()))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(resp))
+}
+
+async fn get_artifact(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ArtifactResponse>, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    let id = ArtifactId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    let rec = state
+        .store
+        .get_artifact(&id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Json(rec.0))
+}
+
+async fn create_instance(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateInstanceRequest>,
+) -> Result<Json<InstanceResponse>, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    enforce_policy(&state, &body.provider.provider_type)?;
+
+    let placement = place_instance(&body);
+    let _ = placement;
+
+    let id = InstanceId::new_random();
+    let mut status = InstanceStatus::Pending;
+    let mut endpoints = vec![];
+
+    if let Ok(provider) = state.providers.get_for_spec(&body.provider) {
+        if provider.validate(&body.provider).is_ok() {
+            let ctx = CreateContext {
+                tenant: body.tenant.clone(),
+                name: body.name.clone(),
+                provider: body.provider.clone(),
+                expose_port: body.network.expose_port,
+            };
+            if let Ok((_, eps)) = provider.create(ctx).await {
+                status = InstanceStatus::Ready;
+                endpoints = eps;
+            } else {
+                status = InstanceStatus::Failed;
+            }
+        } else {
+            status = InstanceStatus::Failed;
+        }
+    }
+
+    let resp = InstanceResponse {
+        id: id.clone(),
+        status,
+        live: false,
+        endpoints,
+        health: None,
+        labels: body.labels.clone(),
+    };
+    state
+        .store
+        .insert_instance(InstanceRecord(resp.clone()))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(resp))
+}
+
+async fn get_instance(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<InstanceResponse>, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    let id = InstanceId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    let rec = state
+        .store
+        .get_instance(&id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Json(rec.0))
+}
+
+async fn stop_instance(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    let id = InstanceId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    let mut rec = state
+        .store
+        .get_instance(&id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    rec.0.status = InstanceStatus::Stopped;
+    state
+        .store
+        .update_instance(rec)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn delete_instance(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    let id = InstanceId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    let mut rec = state
+        .store
+        .get_instance(&id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    rec.0.status = InstanceStatus::Stopped;
+    state
+        .store
+        .update_instance(rec)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_run(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateRunRequest>,
+) -> Result<Json<RunResponse>, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    enforce_policy(&state, &body.provider.provider_type)?;
+
+    let id = RunId::new_random();
+    let resp = RunResponse {
+        id: id.clone(),
+        status: RunStatus::Pending,
+        endpoints: vec![],
+        exit_code: None,
+    };
+    let _ = body;
+    state
+        .store
+        .insert_run(RunRecord(resp.clone()))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(resp))
+}
+
+async fn get_run(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<RunResponse>, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    let id = RunId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    let rec = state
+        .store
+        .get_run(&id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Json(rec.0))
+}
+
+async fn create_session(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateSessionRequest>,
+) -> Result<Json<SessionResponse>, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    enforce_policy(&state, &body.provider.provider_type)?;
+
+    let id = SessionId::new_random();
+    let resp = SessionResponse {
+        id: id.clone(),
+        status: SessionStatus::Pending,
+        live: false,
+        endpoints: vec![],
+        labels: body.labels.clone(),
+    };
+    let _ = body;
+    state
+        .store
+        .insert_session(SessionRecord(resp.clone()))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(resp))
+}
+
+async fn get_session(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<SessionResponse>, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    let id = SessionId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    let rec = state
+        .store
+        .get_session(&id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Json(rec.0))
+}
+
+async fn delete_session(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    let id = SessionId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    state
+        .store
+        .delete_session(&id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn events_stub() -> impl IntoResponse {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(serde_json::json!({"message":"SSE not implemented in P0 scaffold"})),
+    )
+}
+
+fn enforce_policy(state: &ControllerState, provider_type: &str) -> Result<(), StatusCode> {
+    if provider_type == "process-local" {
+        if !state.allow_process_local {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    } else if state.untrusted_requires_microvm && provider_type != "local-firecracker" {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}

@@ -1,0 +1,14 @@
+[package]
+name = "carton-provider-process"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Dev-only process-local provider (tier A)"
+
+[dependencies]
+async-trait = { workspace = true }
+carton-provider = { workspace = true }
+carton-wire = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

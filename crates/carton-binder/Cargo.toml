@@ -1,0 +1,11 @@
+[package]
+name = "carton-binder"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+carton-config = { workspace = true }
+carton-synvoid = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

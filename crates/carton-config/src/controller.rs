@@ -1,0 +1,117 @@
+use serde::{Deserialize, Serialize};
+
+use crate::ConfigError;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ControllerConfig {
+    #[serde(default)]
+    pub server: ServerSection,
+    #[serde(default)]
+    pub store: StoreSection,
+    #[serde(default)]
+    pub policy: PolicySection,
+    #[serde(default)]
+    pub scheduler: SchedulerSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerSection {
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    #[serde(default = "default_api_key_env")]
+    pub api_key_env: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreSection {
+    #[serde(default = "default_sqlite")]
+    pub backend: String,
+    #[serde(default = "default_store_path")]
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicySection {
+    #[serde(default = "default_true")]
+    pub untrusted_code_requires_microvm: bool,
+    #[serde(default = "default_max_instances")]
+    pub max_instances_per_tenant: u32,
+    #[serde(default)]
+    pub allow_process_local: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchedulerSection {
+    #[serde(default = "default_overlay")]
+    pub overlay_cidr: String,
+}
+
+impl Default for ServerSection {
+    fn default() -> Self {
+        Self {
+            listen: default_listen(),
+            api_key_env: default_api_key_env(),
+        }
+    }
+}
+
+impl Default for StoreSection {
+    fn default() -> Self {
+        Self {
+            backend: default_sqlite(),
+            path: default_store_path(),
+        }
+    }
+}
+
+impl Default for PolicySection {
+    fn default() -> Self {
+        Self {
+            untrusted_code_requires_microvm: true,
+            max_instances_per_tenant: default_max_instances(),
+            allow_process_local: false,
+        }
+    }
+}
+
+impl Default for SchedulerSection {
+    fn default() -> Self {
+        Self {
+            overlay_cidr: default_overlay(),
+        }
+    }
+}
+
+impl ControllerConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.store.backend != "sqlite" && self.store.backend != "postgres" {
+            return Err(ConfigError::Validation(format!(
+                "unsupported store backend {}",
+                self.store.backend
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn default_listen() -> String {
+    "127.0.0.1:7443".to_string()
+}
+fn default_api_key_env() -> String {
+    "CARTON_CONTROLLER_KEY".to_string()
+}
+fn default_sqlite() -> String {
+    "sqlite".to_string()
+}
+fn default_store_path() -> String {
+    "/var/lib/carton/controller.db".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_max_instances() -> u32 {
+    20
+}
+fn default_overlay() -> String {
+    "10.42.0.0/16".to_string()
+}

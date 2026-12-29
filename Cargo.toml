@@ -1,0 +1,143 @@
+[package]
+name = "carton"
+version = "0.1.0"
+description = "microVM origin control plane"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/dbowm91/carton"
+publish = false
+exclude = ["plans/", "architecture/", "docs/", "tests/", ".github/"]
+
+[lib]
+name = "carton"
+path = "src/lib.rs"
+
+[[bin]]
+name = "carton"
+path = "src/main.rs"
+
+[[bin]]
+name = "carton-mcp"
+path = "src/bin/carton-mcp.rs"
+
+[features]
+default = ["local-firecracker", "dev-process"]
+local-firecracker = ["carton-provider-firecracker"]
+dev-process = ["carton-provider-process"]
+
+[workspace]
+members = [
+    ".",
+    "crates/carton-core",
+    "crates/carton-config",
+    "crates/carton-wire",
+    "crates/carton-store",
+    "crates/carton-scheduler",
+    "crates/carton-provider",
+    "crates/carton-artifact",
+    "crates/carton-secrets",
+    "crates/carton-events",
+    "crates/carton-synvoid",
+    "crates/carton-node-protocol",
+    "crates/carton-provider-firecracker",
+    "crates/carton-provider-process",
+    "crates/carton-cli",
+    "crates/carton-controller-api",
+    "crates/carton-node-agent",
+    "crates/carton-mcp",
+    "crates/carton-binder",
+    "tools/xtask",
+    "tools/carton-repo-guards",
+]
+
+[workspace.package]
+license = "MIT"
+edition = "2021"
+repository = "https://github.com/dbowm91/carton"
+authors = ["David Bowman"]
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["json", "macros"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+utoipa = { version = "5", features = ["chrono"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+subtle = "2"
+sha2 = "0.10"
+hex = "0.4"
+http-body-util = "0.1"
+
+carton-core = { path = "crates/carton-core", version = "0.1.0" }
+carton-config = { path = "crates/carton-config", version = "0.1.0" }
+carton-wire = { path = "crates/carton-wire", version = "0.1.0" }
+carton-store = { path = "crates/carton-store", version = "0.1.0" }
+carton-scheduler = { path = "crates/carton-scheduler", version = "0.1.0" }
+carton-provider = { path = "crates/carton-provider", version = "0.1.0" }
+carton-artifact = { path = "crates/carton-artifact", version = "0.1.0" }
+carton-secrets = { path = "crates/carton-secrets", version = "0.1.0" }
+carton-events = { path = "crates/carton-events", version = "0.1.0" }
+carton-synvoid = { path = "crates/carton-synvoid", version = "0.1.0" }
+carton-node-protocol = { path = "crates/carton-node-protocol", version = "0.1.0" }
+carton-provider-firecracker = { path = "crates/carton-provider-firecracker", version = "0.1.0" }
+carton-provider-process = { path = "crates/carton-provider-process", version = "0.1.0" }
+carton-cli = { path = "crates/carton-cli", version = "0.1.0" }
+carton-controller-api = { path = "crates/carton-controller-api", version = "0.1.0" }
+carton-node-agent = { path = "crates/carton-node-agent", version = "0.1.0" }
+carton-mcp = { path = "crates/carton-mcp", version = "0.1.0" }
+carton-binder = { path = "crates/carton-binder", version = "0.1.0" }
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+carton-cli = { workspace = true }
+carton-config = { workspace = true }
+carton-controller-api = { workspace = true }
+carton-node-agent = { workspace = true }
+carton-binder = { workspace = true }
+carton-core = { workspace = true }
+carton-mcp = { workspace = true }
+carton-store = { workspace = true }
+axum = { workspace = true }
+carton-provider = { workspace = true }
+carton-provider-firecracker = { workspace = true, optional = true }
+carton-provider-process = { workspace = true, optional = true }
+
+[profile.ci]
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+incremental = false
+
+[dev-dependencies]
+carton = { path = ".", default-features = false, features = ["dev-process"] }
+carton-config = { workspace = true }
+carton-controller-api = { workspace = true }
+carton-provider = { workspace = true }
+carton-provider-process = { workspace = true }
+carton-store = { workspace = true }
+axum = { workspace = true }
+http-body-util = { workspace = true }
+serde_json = { workspace = true }
+tower = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+tempfile = "3"
+
+[[test]]
+name = "controller_api_roundtrip"
+path = "tests/controller_api_roundtrip.rs"

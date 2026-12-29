@@ -1,0 +1,13 @@
+host_id = "origin-1"
+
+[controller]
+url = "http://127.0.0.1:7443"
+node_token_env = "CARTON_NODE_TOKEN"
+
+[provider]
+firecracker_socket = "/run/firecracker.socket"
+require_kvm = true
+
+[network]
+bridge_name = "carton0"
+artifact_cache_dir = "/var/lib/carton/artifacts"
