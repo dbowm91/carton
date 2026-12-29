@@ -78,3 +78,20 @@ impl SynvoidAgentClient {
         serde_json::to_value(site).unwrap_or(Value::Null)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_prefixes_match_overlay_and_loopback() {
+        assert!(SynvoidAgentClient::validate_upstream_allowlist(
+            "http://10.42.7.12:8080",
+            &["http://127.0.0.1", "http://10.42."]
+        ));
+        assert!(!SynvoidAgentClient::validate_upstream_allowlist(
+            "http://evil.example:8080",
+            &["http://127.0.0.1", "http://10.42."]
+        ));
+    }
+}
