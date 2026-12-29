@@ -14,6 +14,6 @@ jobs:
         with:
           components: clippy, rustfmt
       - name: Install cargo-deny
-        run: cargo install cargo-deny --locked
+        run: cargo install cargo-deny --version 0.21.0 --locked
       - name: Verify
         run: cargo xtask verify
