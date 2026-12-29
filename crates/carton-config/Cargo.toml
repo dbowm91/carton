@@ -1,0 +1,12 @@
+[package]
+name = "carton-config"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Carton TOML configuration types and validation"
+
+[dependencies]
+carton-core = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }

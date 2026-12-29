@@ -1,0 +1,12 @@
+[package]
+name = "carton-store"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Persistence traits and in-memory/SQLite stubs for Carton"
+
+[dependencies]
+async-trait = { workspace = true }
+carton-core = { workspace = true }
+carton-wire = { workspace = true }
+thiserror = { workspace = true }

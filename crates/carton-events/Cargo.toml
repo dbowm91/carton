@@ -1,0 +1,10 @@
+[package]
+name = "carton-events"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+carton-core = { workspace = true }
+serde = { workspace = true }
+chrono = { workspace = true }

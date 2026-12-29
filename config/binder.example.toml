@@ -1,0 +1,12 @@
+[synvoid]
+admin_url = "http://127.0.0.1:8081"
+agent_token_env = "CARTON_SYNVOID_AGENT_TOKEN"
+upstream_allowlist_check = true
+
+[carton]
+events_url = "http://127.0.0.1:7443/v1/events"
+api_key_env = "CARTON_BINDER_KEY"
+
+[behavior]
+site_id_from_label = "synvoid.site_id"
+on_apply_failure = "mark_not_live"

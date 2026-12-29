@@ -1,0 +1,5 @@
+[[tests]]
+name = "controller_api_roundtrip"
+class = "integration"
+owner = "carton"
+description = "Controller HTTP stubs with in-memory store (no KVM)"

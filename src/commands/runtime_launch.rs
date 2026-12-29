@@ -1,0 +1,66 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use carton_config::{load_binder_toml, load_controller_toml, load_node_toml};
+use carton_controller_api::{build_router, ControllerState};
+use carton_core::{AppError, AppResult};
+use carton_store::InMemoryStore;
+
+use crate::binder;
+use crate::commands::plan::PlannedAction;
+use crate::controller;
+use crate::node;
+use crate::providers::build_default_registry;
+
+pub async fn launch(action: PlannedAction, config_path: Option<&str>) -> AppResult<()> {
+    match action {
+        PlannedAction::ServeController => launch_controller(config_path).await,
+        PlannedAction::ServeNode => launch_node(config_path).await,
+        PlannedAction::ServeBinder => launch_binder(config_path).await,
+        other => crate::commands::execute::execute(other, config_path),
+    }
+}
+
+async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
+    let dir = config_dir(config_path);
+    let bytes =
+        std::fs::read(dir.join("controller.toml")).map_err(|e| AppError::Config(e.to_string()))?;
+    let cfg = load_controller_toml(&bytes)?;
+
+    let api_key = std::env::var(&cfg.server.api_key_env).unwrap_or_else(|_| "dev-key".into());
+    let store = Arc::new(InMemoryStore::default());
+    let providers = Arc::new(build_default_registry(cfg.policy.allow_process_local));
+    let state = ControllerState::new(
+        store,
+        providers,
+        api_key,
+        cfg.policy.allow_process_local,
+        cfg.policy.untrusted_code_requires_microvm,
+    );
+    let app = build_router(state);
+    controller::serve(app, &cfg.server.listen).await
+}
+
+async fn launch_node(config_path: Option<&str>) -> AppResult<()> {
+    let dir = config_dir(config_path);
+    let bytes =
+        std::fs::read(dir.join("node.toml")).map_err(|e| AppError::Config(e.to_string()))?;
+    let cfg = load_node_toml(&bytes)?;
+    let providers = Arc::new(build_default_registry(true));
+    node::serve(cfg, providers).await
+}
+
+async fn launch_binder(config_path: Option<&str>) -> AppResult<()> {
+    let dir = config_dir(config_path);
+    let bytes =
+        std::fs::read(dir.join("binder.toml")).map_err(|e| AppError::Config(e.to_string()))?;
+    let cfg = load_binder_toml(&bytes)?;
+    let token = std::env::var(&cfg.synvoid.agent_token_env).unwrap_or_default();
+    binder::serve(cfg, token).await
+}
+
+fn config_dir(config_path: Option<&str>) -> PathBuf {
+    config_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./config"))
+}

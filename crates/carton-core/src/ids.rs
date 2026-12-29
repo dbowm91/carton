@@ -1,0 +1,39 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+macro_rules! id_newtype {
+    ($name:ident, $prefix:literal) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn new_random() -> Self {
+                Self(format!("{}{}", $prefix, Uuid::new_v4().simple()))
+            }
+
+            pub fn parse(raw: &str) -> Option<Self> {
+                raw.strip_prefix($prefix)
+                    .filter(|s| !s.is_empty())
+                    .map(|_| Self(raw.to_string()))
+            }
+
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+id_newtype!(ArtifactId, "art_");
+id_newtype!(InstanceId, "inst_");
+id_newtype!(RunId, "run_");
+id_newtype!(SessionId, "sess_");
+id_newtype!(TenantId, "tenant_");

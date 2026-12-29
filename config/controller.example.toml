@@ -1,0 +1,16 @@
+[server]
+listen = "127.0.0.1:7443"
+api_key_env = "CARTON_CONTROLLER_KEY"
+
+[store]
+backend = "sqlite"
+path = "/var/lib/carton/controller.db"
+
+[policy]
+untrusted_code_requires_microvm = true
+max_instances_per_tenant = 20
+# Dev labs only — never enable for untrusted tenants in production.
+allow_process_local = true
+
+[scheduler]
+overlay_cidr = "10.42.0.0/16"
