@@ -2,11 +2,20 @@
 admin_url = "http://127.0.0.1:8081"
 agent_token_env = "CARTON_SYNVOID_AGENT_TOKEN"
 upstream_allowlist_check = true
+ownership_agent_id = "carton-binder"
 
 [carton]
 events_url = "http://127.0.0.1:7443/v1/events"
-api_key_env = "CARTON_BINDER_KEY"
+api_key_env = "CARTON_API_KEY"
+binder_api_key_env = "CARTON_BINDER_KEY"
+# controller_api_url = "http://127.0.0.1:7443"  # optional; derived from events_url when unset
 
 [behavior]
 site_id_from_label = "synvoid.site_id"
+domains_from_label = "synvoid.domains"
 on_apply_failure = "mark_not_live"
+check_upstream_before_live = false
+
+[fleet]
+multi_worker_rehash = false
+# fleet_rehash_command = "synvoidctl fleet rehash"

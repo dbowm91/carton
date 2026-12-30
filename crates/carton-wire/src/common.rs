@@ -10,7 +10,7 @@ pub struct Endpoint {
     pub scope: EndpointScope,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EndpointScope {
     Internal,

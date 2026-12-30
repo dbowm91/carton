@@ -118,6 +118,10 @@ axum = { workspace = true }
 carton-provider = { workspace = true }
 carton-provider-firecracker = { workspace = true, optional = true }
 carton-provider-process = { workspace = true, optional = true }
+carton-events = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true, features = ["stream"] }
+serde_json = { workspace = true }
 
 [profile.ci]
 inherits = "dev"
@@ -140,7 +144,16 @@ tower = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true }
 tempfile = "3"
+wiremock = "0.6"
+carton-binder = { workspace = true }
+carton-events = { workspace = true }
+carton-core = { workspace = true }
+carton-wire = { workspace = true }
 
 [[test]]
 name = "controller_api_roundtrip"
 path = "tests/controller_api_roundtrip.rs"
+
+[[test]]
+name = "binder_synvoid_mock"
+path = "tests/binder_synvoid_mock.rs"
