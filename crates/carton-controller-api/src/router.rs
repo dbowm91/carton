@@ -24,7 +24,7 @@ pub fn build_router(state: ControllerState) -> Router {
     Router::new()
         .route("/v1/artifacts", post(create_artifact))
         .route("/v1/artifacts/{id}", get(get_artifact))
-        .route("/v1/instances", post(create_instance))
+        .route("/v1/instances", post(create_instance).get(list_instances))
         .route(
             "/v1/instances/{id}",
             get(get_instance)
@@ -153,6 +153,19 @@ async fn create_instance(
     Ok(Json(resp))
 }
 
+async fn list_instances(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<InstanceResponse>>, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    let records = state
+        .store
+        .list_instances()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(records.into_iter().map(|r| r.0).collect()))
+}
+
 async fn get_instance(
     State(state): State<ControllerState>,
     headers: HeaderMap,
@@ -201,6 +214,8 @@ async fn delete_instance(
         .get_instance(&id)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
+    let labels = rec.0.labels.clone();
+    rec.0.live = false;
     rec.0.status = InstanceStatus::Stopped;
     state
         .store
@@ -211,6 +226,7 @@ async fn delete_instance(
         &state,
         CartonEvent::InstanceDeleted {
             instance_id: id,
+            labels,
             at: Utc::now(),
         },
     )

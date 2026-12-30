@@ -17,6 +17,8 @@ pub enum CartonEvent {
     },
     InstanceDeleted {
         instance_id: InstanceId,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
         at: DateTime<Utc>,
     },
     InstanceLive {

@@ -63,7 +63,8 @@ async fn launch_binder(config_path: Option<&str>) -> AppResult<()> {
     let bytes =
         std::fs::read(dir.join("binder.toml")).map_err(|e| AppError::Config(e.to_string()))?;
     let cfg = load_binder_toml(&bytes)?;
-    let token = std::env::var(&cfg.synvoid.agent_token_env).unwrap_or_default();
+    let token = std::env::var(&cfg.synvoid.agent_token_env)
+        .map_err(|_| AppError::Config(format!("missing env {}", cfg.synvoid.agent_token_env)))?;
     binder::serve(cfg, token).await
 }
 
