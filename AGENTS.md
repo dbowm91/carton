@@ -21,7 +21,7 @@ Runs: `fmt` → `clippy -D warnings` (profile `ci`) → `cargo deny check` (when
 - **Controller API** (`carton-controller-api`): Axum routes only; no Firecracker imports (guard-enforced).
 - **Providers** (`carton-provider` trait): `local-firecracker` and `process-local` (`dev-process` feature).
 - **SynVoid client** (`carton-synvoid`): the only crate that may embed `/api/agent/*` paths.
-- **Binder** (`carton-binder`): SynVoid site upsert + reload (P0 skeleton).
+- **Binder** (`carton-binder`): SSE-driven SynVoid agent site upsert + scoped apply (no `/api/config/reload`).
 
 ## Configuration
 

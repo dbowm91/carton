@@ -31,7 +31,7 @@ flowchart LR
 | `instance.ready` | Instance reaches `ready` (payload includes `endpoints`, `labels`) |
 | `instance.deleted` | `DELETE /v1/instances/{id}` |
 | `instance.live` | Binder `PATCH` sets `live: true` after SynVoid apply (P1b) |
-| `binder.apply_failed` | Reserved for binder failures (P1b) |
+| `binder.apply_failed` | Binder reports SynVoid/apply failure via `POST /v1/binder/apply-failed` |
 | `run.endpoint` | Reserved for run endpoint publication |
 | `session.expired` | Reserved for session idle/max teardown |
 

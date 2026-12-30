@@ -9,9 +9,9 @@ use carton_provider::CreateContext;
 use carton_scheduler::place_instance;
 use carton_store::{ArtifactRecord, InstanceRecord, RunRecord, SessionRecord, Store};
 use carton_wire::{
-    ArtifactResponse, CreateInstanceRequest, CreateRunRequest, CreateSessionRequest,
-    InstanceResponse, InstanceStatus, PatchInstanceRequest, RegisterArtifactRequest, RunResponse,
-    RunStatus, SessionResponse, SessionStatus,
+    ArtifactResponse, BinderApplyFailedRequest, CreateInstanceRequest, CreateRunRequest,
+    CreateSessionRequest, InstanceResponse, InstanceStatus, PatchInstanceRequest,
+    RegisterArtifactRequest, RunResponse, RunStatus, SessionResponse, SessionStatus,
 };
 use chrono::Utc;
 use tower_http::trace::TraceLayer;
@@ -38,6 +38,7 @@ pub fn build_router(state: ControllerState) -> Router {
         .route("/v1/sessions/{id}", get(get_session))
         .route("/v1/sessions/{id}", delete(delete_session))
         .route("/v1/events", get(events_sse))
+        .route("/v1/binder/apply-failed", post(binder_apply_failed))
         .route("/health", get(|| async { "ok" }))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -231,10 +232,10 @@ async fn patch_instance(
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
 
-    if let Some(live) = body.live {
-        if !live {
-            return Err(StatusCode::BAD_REQUEST);
-        }
+    let Some(live) = body.live else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if live {
         if rec.0.status != InstanceStatus::Ready {
             return Err(StatusCode::CONFLICT);
         }
@@ -253,7 +254,12 @@ async fn patch_instance(
         )
         .await;
     } else {
-        return Err(StatusCode::BAD_REQUEST);
+        rec.0.live = false;
+        state
+            .store
+            .update_instance(rec.clone())
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
     Ok(Json(rec.0))
@@ -351,6 +357,24 @@ async fn delete_session(
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn binder_apply_failed(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Json(body): Json<BinderApplyFailedRequest>,
+) -> Result<StatusCode, StatusCode> {
+    require_binder_auth(&state, &headers).await?;
+    emit_event(
+        &state,
+        CartonEvent::BinderApplyFailed {
+            instance_id: Some(body.instance_id),
+            reason: body.reason,
+            at: Utc::now(),
+        },
+    )
+    .await;
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn emit_event(state: &ControllerState, event: CartonEvent) {

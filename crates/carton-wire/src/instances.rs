@@ -57,6 +57,13 @@ pub struct PatchInstanceRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BinderApplyFailedRequest {
+    #[schema(value_type = String)]
+    pub instance_id: InstanceId,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct InstanceResponse {
     #[schema(value_type = String)]
     pub id: InstanceId,
