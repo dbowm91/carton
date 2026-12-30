@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 
 use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
+use carton_events::{CartonEvent, StoredEvent};
 use carton_wire::{ArtifactResponse, InstanceResponse, RunResponse, SessionResponse};
 
 #[derive(Debug, thiserror::Error)]
@@ -40,4 +41,14 @@ pub trait Store: Send + Sync {
     async fn insert_session(&self, record: SessionRecord) -> Result<(), StoreError>;
     async fn get_session(&self, id: &SessionId) -> Result<SessionRecord, StoreError>;
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError>;
+
+    /// Append to the durable outbox (monotonic `id`). Subscribers are notified after commit.
+    async fn append_event(&self, event: CartonEvent) -> Result<StoredEvent, StoreError>;
+
+    /// Events strictly after `after_id` (or from the beginning when `None`), bounded by `limit`.
+    async fn list_events_after(
+        &self,
+        after_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, StoreError>;
 }

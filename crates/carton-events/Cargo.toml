@@ -6,5 +6,9 @@ license = "MIT"
 
 [dependencies]
 carton-core = { workspace = true }
+carton-wire = { workspace = true }
 serde = { workspace = true }
 chrono = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -1,21 +1,23 @@
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use carton_artifact::register_stub;
 use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
+use carton_events::CartonEvent;
 use carton_provider::CreateContext;
 use carton_scheduler::place_instance;
 use carton_store::{ArtifactRecord, InstanceRecord, RunRecord, SessionRecord, Store};
 use carton_wire::{
     ArtifactResponse, CreateInstanceRequest, CreateRunRequest, CreateSessionRequest,
-    InstanceResponse, InstanceStatus, RegisterArtifactRequest, RunResponse, RunStatus,
-    SessionResponse, SessionStatus,
+    InstanceResponse, InstanceStatus, PatchInstanceRequest, RegisterArtifactRequest, RunResponse,
+    RunStatus, SessionResponse, SessionStatus,
 };
+use chrono::Utc;
 use tower_http::trace::TraceLayer;
 
 use crate::auth::verify_api_key;
+use crate::events::{events_sse, require_binder_auth};
 use crate::state::ControllerState;
 
 pub fn build_router(state: ControllerState) -> Router {
@@ -23,15 +25,19 @@ pub fn build_router(state: ControllerState) -> Router {
         .route("/v1/artifacts", post(create_artifact))
         .route("/v1/artifacts/{id}", get(get_artifact))
         .route("/v1/instances", post(create_instance))
-        .route("/v1/instances/{id}", get(get_instance))
+        .route(
+            "/v1/instances/{id}",
+            get(get_instance)
+                .patch(patch_instance)
+                .delete(delete_instance),
+        )
         .route("/v1/instances/{id}/stop", post(stop_instance))
-        .route("/v1/instances/{id}", delete(delete_instance))
         .route("/v1/runs", post(create_run))
         .route("/v1/runs/{id}", get(get_run))
         .route("/v1/sessions", post(create_session))
         .route("/v1/sessions/{id}", get(get_session))
         .route("/v1/sessions/{id}", delete(delete_session))
-        .route("/v1/events", get(events_stub))
+        .route("/v1/events", get(events_sse))
         .route("/health", get(|| async { "ok" }))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -129,6 +135,20 @@ async fn create_instance(
         .insert_instance(InstanceRecord(resp.clone()))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if resp.status == InstanceStatus::Ready {
+        emit_event(
+            &state,
+            CartonEvent::InstanceReady {
+                instance_id: id,
+                endpoints: resp.endpoints.clone(),
+                labels: resp.labels.clone(),
+                at: Utc::now(),
+            },
+        )
+        .await;
+    }
+
     Ok(Json(resp))
 }
 
@@ -186,7 +206,57 @@ async fn delete_instance(
         .update_instance(rec)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    emit_event(
+        &state,
+        CartonEvent::InstanceDeleted {
+            instance_id: id,
+            at: Utc::now(),
+        },
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn patch_instance(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<PatchInstanceRequest>,
+) -> Result<Json<InstanceResponse>, StatusCode> {
+    require_binder_auth(&state, &headers).await?;
+    let id = InstanceId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    let mut rec = state
+        .store
+        .get_instance(&id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+
+    if let Some(live) = body.live {
+        if !live {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if rec.0.status != InstanceStatus::Ready {
+            return Err(StatusCode::CONFLICT);
+        }
+        rec.0.live = true;
+        state
+            .store
+            .update_instance(rec.clone())
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        emit_event(
+            &state,
+            CartonEvent::InstanceLive {
+                instance_id: id.clone(),
+                at: Utc::now(),
+            },
+        )
+        .await;
+    } else {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    Ok(Json(rec.0))
 }
 
 async fn create_run(
@@ -283,11 +353,10 @@ async fn delete_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn events_stub() -> impl IntoResponse {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(serde_json::json!({"message":"SSE not implemented in P0 scaffold"})),
-    )
+async fn emit_event(state: &ControllerState, event: CartonEvent) {
+    if let Err(err) = state.store.append_event(event).await {
+        tracing::warn!(%err, "failed to append lifecycle event");
+    }
 }
 
 fn enforce_policy(state: &ControllerState, provider_type: &str) -> Result<(), StatusCode> {

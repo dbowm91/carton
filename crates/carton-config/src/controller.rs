@@ -9,6 +9,8 @@ pub struct ControllerConfig {
     #[serde(default)]
     pub store: StoreSection,
     #[serde(default)]
+    pub events: EventsSection,
+    #[serde(default)]
     pub policy: PolicySection,
     #[serde(default)]
     pub scheduler: SchedulerSection,
@@ -20,6 +22,8 @@ pub struct ServerSection {
     pub listen: String,
     #[serde(default = "default_api_key_env")]
     pub api_key_env: String,
+    #[serde(default = "default_binder_api_key_env")]
+    pub binder_api_key_env: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,11 +50,31 @@ pub struct SchedulerSection {
     pub overlay_cidr: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventsSection {
+    /// Drop oldest outbox rows when age exceeds this many hours.
+    #[serde(default = "default_retention_hours")]
+    pub retention_hours: u32,
+    /// Drop oldest rows when the outbox exceeds this count.
+    #[serde(default = "default_retention_max")]
+    pub retention_max: usize,
+}
+
 impl Default for ServerSection {
     fn default() -> Self {
         Self {
             listen: default_listen(),
             api_key_env: default_api_key_env(),
+            binder_api_key_env: default_binder_api_key_env(),
+        }
+    }
+}
+
+impl Default for EventsSection {
+    fn default() -> Self {
+        Self {
+            retention_hours: default_retention_hours(),
+            retention_max: default_retention_max(),
         }
     }
 }
@@ -99,6 +123,15 @@ fn default_listen() -> String {
 }
 fn default_api_key_env() -> String {
     "CARTON_CONTROLLER_KEY".to_string()
+}
+fn default_binder_api_key_env() -> String {
+    "CARTON_BINDER_KEY".to_string()
+}
+fn default_retention_hours() -> u32 {
+    24
+}
+fn default_retention_max() -> usize {
+    10_000
 }
 fn default_sqlite() -> String {
     "sqlite".to_string()

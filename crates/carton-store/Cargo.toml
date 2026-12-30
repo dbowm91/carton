@@ -8,5 +8,8 @@ description = "Persistence traits and in-memory/SQLite stubs for Carton"
 [dependencies]
 async-trait = { workspace = true }
 carton-core = { workspace = true }
+carton-events = { workspace = true }
 carton-wire = { workspace = true }
+chrono = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
