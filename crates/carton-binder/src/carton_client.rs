@@ -34,7 +34,6 @@ impl CartonControllerClient {
         }
     }
 
-    #[cfg(test)]
     pub fn with_http(
         base: impl Into<String>,
         api_key: impl Into<String>,

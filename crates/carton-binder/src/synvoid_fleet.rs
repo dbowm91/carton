@@ -1,3 +1,4 @@
+use reqwest::Client;
 use serde_json::Value;
 use tracing::warn;
 
@@ -10,14 +11,19 @@ pub struct SynvoidFleet {
 
 impl SynvoidFleet {
     pub fn new(admin_urls: &[String], token: &str) -> Self {
+        Self::new_with_http(admin_urls, token, None)
+    }
+
+    pub fn new_with_http(admin_urls: &[String], token: &str, http: Option<Client>) -> Self {
         let clients = admin_urls
             .iter()
             .map(|base| {
                 let trimmed = base.trim_end_matches('/').to_string();
-                (
-                    trimmed.clone(),
-                    SynvoidAgentClient::new(trimmed, token.to_string()),
-                )
+                let client = match &http {
+                    Some(h) => SynvoidAgentClient::with_http(trimmed.clone(), token, h.clone()),
+                    None => SynvoidAgentClient::new(trimmed.clone(), token.to_string()),
+                };
+                (trimmed, client)
             })
             .collect();
         Self { clients }

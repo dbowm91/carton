@@ -66,7 +66,6 @@ impl SynvoidAgentClient {
         }
     }
 
-    #[cfg(test)]
     pub fn with_http(base: impl Into<String>, token: impl Into<String>, http: Client) -> Self {
         Self {
             base: base.into(),

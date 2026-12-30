@@ -6,5 +6,6 @@ pub use client::{
     SynvoidError,
 };
 pub use http::{
-    default_http_client, validate_site_id, CONNECT_TIMEOUT, REQUEST_TIMEOUT, SSE_IDLE_TIMEOUT,
+    default_http_client, http_client_with_request_timeout, validate_site_id, CONNECT_TIMEOUT,
+    REQUEST_TIMEOUT, SSE_IDLE_TIMEOUT,
 };

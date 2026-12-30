@@ -247,6 +247,7 @@ dependencies = [
  "carton-provider-firecracker",
  "carton-provider-process",
  "carton-store",
+ "carton-synvoid",
  "carton-wire",
  "chrono",
  "clap",

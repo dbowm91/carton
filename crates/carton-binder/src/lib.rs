@@ -11,6 +11,7 @@ use carton_core::InstanceId;
 use carton_events::CartonEvent;
 use carton_synvoid::{AgentSiteUpsert, SynvoidAgentClient};
 use carton_wire::{Endpoint, EndpointScope};
+use reqwest::Client;
 use tracing::{info, warn};
 
 pub use carton_client::CartonControllerClient;
@@ -49,8 +50,19 @@ pub enum BindError {
 
 impl BinderRuntime {
     pub fn new(cfg: BinderConfig, agent_token: String) -> Self {
+        Self::new_with_synvoid_http(cfg, agent_token, None)
+    }
+
+    pub fn new_with_synvoid_http(
+        cfg: BinderConfig,
+        agent_token: String,
+        synvoid_http: Option<Client>,
+    ) -> Self {
         let urls = cfg.synvoid_admin_urls();
-        let synvoid = SynvoidFleet::new(&urls, &agent_token);
+        let synvoid = match synvoid_http {
+            None => SynvoidFleet::new(&urls, &agent_token),
+            Some(http) => SynvoidFleet::new_with_http(&urls, &agent_token, Some(http)),
+        };
         Self { cfg, synvoid }
     }
 
@@ -144,7 +156,7 @@ impl BinderRuntime {
         priors: &[Option<serde_json::Value>],
     ) -> Result<(), BindError> {
         if let Err(err) = self.synvoid.upsert_site_all(site, priors).await {
-            self.synvoid.rollback_site(&site.site_id, priors).await;
+            // `upsert_site_all` already rolls back POPs that succeeded before the failure.
             return Err(BindError::Synvoid(err));
         }
 

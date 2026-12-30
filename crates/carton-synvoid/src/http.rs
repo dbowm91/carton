@@ -10,9 +10,14 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub fn default_http_client() -> Client {
+    http_client_with_request_timeout(REQUEST_TIMEOUT)
+}
+
+pub fn http_client_with_request_timeout(request: Duration) -> Client {
+    let connect = CONNECT_TIMEOUT.min(request);
     Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(connect)
+        .timeout(request)
         .build()
         .expect("reqwest client")
 }
