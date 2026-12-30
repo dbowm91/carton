@@ -4,7 +4,8 @@ use std::sync::Arc;
 use carton_config::{load_binder_toml, load_controller_toml, load_node_toml};
 use carton_controller_api::{build_router, ControllerState};
 use carton_core::{AppError, AppResult};
-use carton_store::InMemoryStore;
+use carton_store::{EventRetention, InMemoryStore};
+use std::time::Duration;
 
 use crate::binder;
 use crate::commands::plan::PlannedAction;
@@ -28,12 +29,19 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
     let cfg = load_controller_toml(&bytes)?;
 
     let api_key = std::env::var(&cfg.server.api_key_env).unwrap_or_else(|_| "dev-key".into());
-    let store = Arc::new(InMemoryStore::default());
+    let binder_api_key =
+        std::env::var(&cfg.server.binder_api_key_env).unwrap_or_else(|_| String::new());
+    let retention = EventRetention {
+        max_age: Duration::from_secs(u64::from(cfg.events.retention_hours) * 3600),
+        max_count: cfg.events.retention_max,
+    };
+    let store = Arc::new(InMemoryStore::new(retention));
     let providers = Arc::new(build_default_registry(cfg.policy.allow_process_local));
     let state = ControllerState::new(
         store,
         providers,
         api_key,
+        binder_api_key,
         cfg.policy.allow_process_local,
         cfg.policy.untrusted_code_requires_microvm,
     );

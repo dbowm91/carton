@@ -6,7 +6,7 @@ use utoipa::ToSchema;
 
 use crate::{Endpoint, HealthProbe, ProviderRef};
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InstanceStatus {
     Pending,
@@ -49,6 +49,11 @@ pub struct CreateInstanceRequest {
 pub struct InstanceNetwork {
     #[serde(default = "default_expose_port")]
     pub expose_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PatchInstanceRequest {
+    pub live: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

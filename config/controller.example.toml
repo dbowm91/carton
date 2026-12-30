@@ -1,6 +1,7 @@
 [server]
 listen = "127.0.0.1:7443"
 api_key_env = "CARTON_CONTROLLER_KEY"
+binder_api_key_env = "CARTON_BINDER_KEY"
 
 [store]
 backend = "sqlite"
@@ -14,3 +15,7 @@ allow_process_local = true
 
 [scheduler]
 overlay_cidr = "10.42.0.0/16"
+
+[events]
+retention_hours = 24
+retention_max = 10000

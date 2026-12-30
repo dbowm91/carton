@@ -1,18 +1,94 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use async_trait::async_trait;
+use carton_events::{CartonEvent, StoredEvent};
+use tokio::sync::broadcast;
 
 use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 
+use crate::events::{event_age, EventRetention};
 use crate::traits::{ArtifactRecord, InstanceRecord, RunRecord, SessionRecord, Store, StoreError};
 
-#[derive(Default)]
+const EVENT_BROADCAST_CAPACITY: usize = 256;
+
 pub struct InMemoryStore {
     artifacts: RwLock<HashMap<String, ArtifactRecord>>,
     instances: RwLock<HashMap<String, InstanceRecord>>,
     runs: RwLock<HashMap<String, RunRecord>>,
     sessions: RwLock<HashMap<String, SessionRecord>>,
+    events: RwLock<Vec<StoredEvent>>,
+    next_event_id: AtomicU64,
+    event_tx: broadcast::Sender<StoredEvent>,
+    retention: EventRetention,
+}
+
+impl Default for InMemoryStore {
+    fn default() -> Self {
+        Self::new(EventRetention::default())
+    }
+}
+
+impl InMemoryStore {
+    pub fn new(retention: EventRetention) -> Self {
+        let (event_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        Self {
+            artifacts: RwLock::new(HashMap::new()),
+            instances: RwLock::new(HashMap::new()),
+            runs: RwLock::new(HashMap::new()),
+            sessions: RwLock::new(HashMap::new()),
+            events: RwLock::new(Vec::new()),
+            next_event_id: AtomicU64::new(0),
+            event_tx,
+            retention,
+        }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<StoredEvent> {
+        self.event_tx.subscribe()
+    }
+
+    fn append_event_inner(&self, event: CartonEvent) -> Result<StoredEvent, StoreError> {
+        let id = self.next_event_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let stored = StoredEvent { id, payload: event };
+        let mut guard = self
+            .events
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        guard.push(stored.clone());
+        while guard.len() > 1 {
+            let oldest = guard.first().expect("len > 1");
+            let age = event_age(&oldest.payload);
+            if self.retention.trim_threshold(guard.len(), Some(age)) {
+                guard.remove(0);
+            } else {
+                break;
+            }
+        }
+        drop(guard);
+        let _ = self.event_tx.send(stored.clone());
+        Ok(stored)
+    }
+
+    fn list_events_after_inner(
+        &self,
+        after_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, StoreError> {
+        let guard = self
+            .events
+            .read()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let after = after_id.unwrap_or(0);
+        let out: Vec<StoredEvent> = guard
+            .iter()
+            .filter(|e| e.id > after)
+            .take(limit)
+            .cloned()
+            .collect();
+        Ok(out)
+    }
 }
 
 #[async_trait]
@@ -112,5 +188,17 @@ impl Store for InMemoryStore {
             .remove(id.as_str())
             .map(|_| ())
             .ok_or(StoreError::NotFound)
+    }
+
+    async fn append_event(&self, event: CartonEvent) -> Result<StoredEvent, StoreError> {
+        self.append_event_inner(event)
+    }
+
+    async fn list_events_after(
+        &self,
+        after_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, StoreError> {
+        self.list_events_after_inner(after_id, limit)
     }
 }

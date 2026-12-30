@@ -60,6 +60,8 @@ authors = ["David Bowman"]
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["json", "macros"] }
+async-stream = "0.3"
+futures-util = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -124,6 +126,7 @@ debug = "line-tables-only"
 incremental = false
 
 [dev-dependencies]
+futures-util = { workspace = true }
 carton = { path = ".", default-features = false, features = ["dev-process"] }
 carton-config = { workspace = true }
 carton-controller-api = { workspace = true }

@@ -1,4 +1,5 @@
 mod auth;
+mod events;
 mod router;
 mod state;
 
