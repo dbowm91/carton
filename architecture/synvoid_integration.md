@@ -37,9 +37,13 @@ Site `POST`/`PUT` responses include `data_plane: { applied, router_epoch?, skipp
 - Controller `binder_api_key_env` matches binder `carton.binder_api_key_env`.
 - DNS/TLS on the operator SynVoid `main.toml` pointing public vhosts at the edge listener.
 
-## Multi-worker SynVoid
+## Multi-POP / multi-worker SynVoid
 
-When SynVoid runs multiple unified workers, optional `fleet.multi_worker_rehash = true` runs `fleet.fleet_rehash_command` after a successful apply (documented operator step; not required for single-worker lab).
+Agent site mutations (`POST/PUT/DELETE /api/agent/sites`) apply to **local disk + the local data plane only**; SynVoid audit marks `propagation: not_applicable` (no automatic mesh replication of agent-created sites). For a small multi-VPS fleet, set `synvoid.admin_urls` to every POP admin API base and the binder upserts each POP before `live: true`. Partial POP failure rolls back earlier POPs and reports `binder.apply_failed`.
+
+When one SynVoid process runs multiple unified workers on a node, optional `fleet.multi_worker_rehash = true` runs `fleet.fleet_rehash_argv` (no shell, cleared env, 60s timeout) after apply; failure leaves the instance not live.
+
+See SynVoid [SMALL_VPS_MESH.md](https://github.com/dbowm91/synvoid/blob/main/docs/SMALL_VPS_MESH.md) (“do not rely on mesh to replicate application files”).
 
 ## Security
 

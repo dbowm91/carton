@@ -1,12 +1,12 @@
 [synvoid]
 admin_url = "http://127.0.0.1:8081"
+# admin_urls = ["http://pop-a:8081", "http://pop-b:8081"]  # multi-POP: agent sites are local per SynVoid node
 agent_token_env = "CARTON_SYNVOID_AGENT_TOKEN"
 upstream_allowlist_check = true
-ownership_agent_id = "carton-binder"
 
 [carton]
 events_url = "http://127.0.0.1:7443/v1/events"
-api_key_env = "CARTON_API_KEY"
+api_key_env = "CARTON_CONTROLLER_KEY"
 binder_api_key_env = "CARTON_BINDER_KEY"
 # controller_api_url = "http://127.0.0.1:7443"  # optional; derived from events_url when unset
 
@@ -18,4 +18,4 @@ check_upstream_before_live = false
 
 [fleet]
 multi_worker_rehash = false
-# fleet_rehash_command = "synvoidctl fleet rehash"
+# fleet_rehash_argv = ["synvoidctl", "fleet", "rehash"]

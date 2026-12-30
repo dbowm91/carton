@@ -4,15 +4,18 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use carton_binder::{BinderRuntime, CartonControllerClient};
+use carton_binder::{
+    run_sse_once, BinderLoopState, BinderRuntime, CartonControllerClient, SseSessionParams,
+};
 use carton_config::BinderConfig;
 use carton_controller_api::{build_router, ControllerState};
 use carton_core::InstanceId;
-use carton_events::CartonEvent;
 use carton_provider::ProviderRegistry;
 use carton_provider_process::ProcessLocalProvider;
 use carton_store::{EventRetention, InMemoryStore, Store};
+use carton_wire::InstanceStatus;
 use http_body_util::BodyExt;
+use serde_json::json;
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -30,20 +33,75 @@ fn test_state(store: Arc<InMemoryStore>) -> ControllerState {
     )
 }
 
+async fn start_controller(store: Arc<InMemoryStore>) -> (String, tokio::task::JoinHandle<()>) {
+    let app = build_router(test_state(store));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (base, server)
+}
+
+fn binder_cfg(synvoid_uri: &str, controller_base: &str) -> BinderConfig {
+    let mut cfg = BinderConfig::default();
+    cfg.synvoid.admin_url = synvoid_uri.to_string();
+    cfg.carton.events_url = format!("{controller_base}/v1/events");
+    cfg.carton.controller_api_url = Some(controller_base.to_string());
+    cfg.behavior.check_upstream_before_live = false;
+    cfg
+}
+
+async fn wait_live(store: &InMemoryStore, id: &str) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let instance_id = InstanceId::parse(id).expect("instance id");
+        if let Ok(rec) = store.get_instance(&instance_id).await {
+            if rec.0.live {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+async fn run_binder_sse(
+    cfg: BinderConfig,
+    api_key: &str,
+    state: Arc<tokio::sync::Mutex<BinderLoopState>>,
+) {
+    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
+    let carton = CartonControllerClient::new(cfg.controller_base_url(), api_key, "test-binder-key");
+    let last_event_id = state.lock().await.last_event_id;
+    let _ = run_sse_once(
+        runtime,
+        carton,
+        state,
+        SseSessionParams {
+            events_url: cfg.carton.events_url,
+            api_key: api_key.to_string(),
+            last_event_id,
+        },
+    )
+    .await;
+}
+
 #[tokio::test]
-async fn binder_sets_live_via_synvoid_agent_apply_path() {
+async fn binder_sets_live_via_real_sse_loop() {
     let synvoid = MockServer::start().await;
 
     Mock::given(method("GET"))
         .and(path("/api/agent/sites/mock-site"))
         .respond_with(ResponseTemplate::new(404))
-        .expect(1)
+        .expect(1..)
         .mount(&synvoid)
         .await;
 
     Mock::given(method("POST"))
         .and(path("/api/agent/sites"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": "mock-site",
             "data_plane": { "applied": true, "router_epoch": 1 }
         })))
@@ -51,54 +109,28 @@ async fn binder_sets_live_via_synvoid_agent_apply_path() {
         .mount(&synvoid)
         .await;
 
-    Mock::given(method("POST"))
-        .and(path("/api/config/reload"))
-        .respond_with(ResponseTemplate::new(403))
-        .expect(0)
-        .mount(&synvoid)
-        .await;
-
     let store = Arc::new(InMemoryStore::new(EventRetention::default()));
-    let app = build_router(test_state(store.clone()));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    let controller_base = format!("http://{addr}");
+    let (controller_base, server) = start_controller(store.clone()).await;
 
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let cfg = binder_cfg(&synvoid.uri(), &controller_base);
+    let state = Arc::new(tokio::sync::Mutex::new(BinderLoopState::new()));
 
-    let mut cfg = BinderConfig::default();
-    cfg.synvoid.admin_url = synvoid.uri();
-    cfg.carton.events_url = format!("{controller_base}/v1/events");
-    cfg.carton.controller_api_url = Some(controller_base.clone());
-    cfg.behavior.check_upstream_before_live = false;
-
-    let runtime = Arc::new(BinderRuntime::new(cfg, "synvoid-test-token".into()));
-    let carton =
-        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
-
-    let runtime_bg = runtime.clone();
-    let carton_bg = carton.clone();
-    let events_task = tokio::spawn(async move {
-        binder_sse_loop(
-            format!("{controller_base}/v1/events"),
-            "test-api-key",
-            runtime_bg,
-            carton_bg,
-        )
-        .await
+    let cfg_bg = cfg.clone();
+    let sse_task = tokio::spawn(async move {
+        run_binder_sse(cfg_bg, "test-api-key", state).await;
     });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let app = build_router(test_state(store.clone()));
-    let body = serde_json::json!({
+    let body = json!({
         "name": "binder-mock",
         "tenant": "t1",
         "artifact_id": "art_x",
         "provider": { "type": "process-local" },
-        "labels": { "synvoid.site_id": "mock-site" }
+        "labels": { "synvoid.site_id": "mock-site" },
+        "resources": { "vcpu": 1, "memory_mb": 512 },
+        "network": { "expose_port": 18080 }
     });
     let req = Request::builder()
         .method("POST")
@@ -111,76 +143,347 @@ async fn binder_sets_live_via_synvoid_agent_apply_path() {
     assert_eq!(resp.status(), StatusCode::OK);
     let created: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let id = created["id"].as_str().unwrap().to_string();
+    let id = created["id"].as_str().unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut live = false;
-    while tokio::time::Instant::now() < deadline {
-        let instance_id = InstanceId::parse(&id).expect("instance id");
-        let rec = store.get_instance(&instance_id).await;
-        if let Ok(rec) = rec {
-            if rec.0.live {
-                live = true;
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert!(wait_live(&store, id).await, "binder should PATCH live=true");
 
-    events_task.abort();
+    sse_task.abort();
     server.abort();
-
-    assert!(live, "binder should PATCH live=true after SynVoid upsert");
     synvoid.verify().await;
 }
 
-async fn binder_sse_loop(
-    events_url: String,
-    api_key: &str,
-    runtime: Arc<BinderRuntime>,
-    carton: CartonControllerClient,
-) {
+#[tokio::test]
+async fn binder_fails_closed_when_data_plane_not_applied() {
+    let synvoid = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/agent/sites/no-apply"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&synvoid)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/agent/sites"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data_plane": { "applied": false, "skipped_reason": "test skip" }
+        })))
+        .mount(&synvoid)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/agent/apply"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data_plane": { "applied": false, "skipped_reason": "still false" }
+        })))
+        .mount(&synvoid)
+        .await;
+
+    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let (controller_base, server) = start_controller(store.clone()).await;
+    let cfg = binder_cfg(&synvoid.uri(), &controller_base);
+    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
+    let carton =
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+
+    let app = build_router(test_state(store.clone()));
+    let body = json!({
+        "name": "x",
+        "tenant": "t1",
+        "artifact_id": "a",
+        "provider": { "type": "process-local" },
+        "labels": { "synvoid.site_id": "no-apply" }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/instances")
+        .header("authorization", "Bearer test-api-key")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let created: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let sse_state = Arc::new(tokio::sync::Mutex::new(BinderLoopState::new()));
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_sse_once(
+            runtime,
+            carton.clone(),
+            sse_state.clone(),
+            SseSessionParams {
+                events_url: cfg.carton.events_url,
+                api_key: "test-api-key".into(),
+                last_event_id: 0,
+            },
+        ),
+    )
+    .await;
+
+    let instance_id = InstanceId::parse(&id).unwrap();
+    let rec = store.get_instance(&instance_id).await.unwrap();
+    assert!(!rec.0.live);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn binder_delete_removes_synvoid_site_and_clears_live() {
+    let synvoid = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/agent/sites/del-site"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&synvoid)
+        .await;
+
+    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let (controller_base, server) = start_controller(store.clone()).await;
+    let cfg = binder_cfg(&synvoid.uri(), &controller_base);
+    let runtime = Arc::new(BinderRuntime::new(cfg, "synvoid-test-token".into()));
+    let carton =
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+
+    let id = InstanceId::new_random();
+    store
+        .insert_instance(carton_store::InstanceRecord(
+            carton_wire::InstanceResponse {
+                id: id.clone(),
+                status: InstanceStatus::Ready,
+                live: true,
+                endpoints: vec![],
+                health: None,
+                labels: [("synvoid.site_id".into(), "del-site".into())]
+                    .into_iter()
+                    .collect(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let sse_state = Arc::new(tokio::sync::Mutex::new(BinderLoopState::new()));
+    sse_state
+        .lock()
+        .await
+        .site_by_instance
+        .insert(id.clone(), "del-site".into());
+
+    let event = carton_events::CartonEvent::InstanceDeleted {
+        instance_id: id.clone(),
+        labels: [("synvoid.site_id".into(), "del-site".into())]
+            .into_iter()
+            .collect(),
+        at: chrono::Utc::now(),
+    };
+    runtime
+        .handle_carton_event(&carton, &event)
+        .await
+        .expect("delete bind");
+
+    let rec = store.get_instance(&id).await.unwrap();
+    assert!(!rec.0.live);
+
+    server.abort();
+    synvoid.verify().await;
+}
+
+#[tokio::test]
+async fn sse_reconnect_honors_last_event_id() {
+    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let (controller_base, server) = start_controller(store.clone()).await;
+
+    let app = build_router(test_state(store.clone()));
+    let body = json!({
+        "name": "x",
+        "tenant": "t1",
+        "artifact_id": "a",
+        "provider": { "type": "process-local" },
+        "labels": { "synvoid.site_id": "replay-site" }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/instances")
+        .header("authorization", "Bearer test-api-key")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    app.oneshot(req).await.unwrap();
+
     let client = reqwest::Client::new();
     let resp = client
-        .get(&events_url)
-        .header("Authorization", format!("Bearer {api_key}"))
+        .get(format!("{controller_base}/v1/events"))
+        .header("Authorization", "Bearer test-api-key")
+        .header("Last-Event-ID", "1")
         .send()
         .await
-        .expect("events connect");
+        .unwrap();
     assert!(resp.status().is_success());
 
-    let mut buffer = String::new();
-    let mut event_name = String::new();
-    let mut data_lines: Vec<String> = Vec::new();
-    let mut stream = resp.bytes_stream();
     use futures_util::StreamExt;
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.expect("chunk");
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim_end_matches('\r').to_string();
-            buffer.drain(..=pos);
-            if line.is_empty() {
-                if !data_lines.is_empty() {
-                    let data = data_lines.join("\n");
-                    if event_name.is_empty() || event_name == "instance.ready" {
-                        if let Ok(event) = serde_json::from_str::<CartonEvent>(&data) {
-                            if matches!(event, CartonEvent::InstanceReady { .. }) {
-                                let _ = runtime.handle_carton_event(&carton, &event).await;
-                            }
-                        }
-                    }
-                    data_lines.clear();
-                    event_name.clear();
-                }
-                continue;
-            }
-            if let Some(name) = line.strip_prefix("event:") {
-                event_name = name.trim().to_string();
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.trim_start().to_string());
-            }
+    let mut stream = resp.bytes_stream();
+    let mut seen = String::new();
+    for _ in 0..4 {
+        let chunk = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .ok()
+            .flatten()
+            .transpose()
+            .ok()
+            .flatten();
+        if let Some(chunk) = chunk {
+            seen.push_str(&String::from_utf8_lossy(&chunk));
         }
     }
+    assert!(
+        !seen.contains("instance.ready"),
+        "replay after id 1 should not include the first ready event"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn binder_synvoid_upsert_error_reports_apply_failed() {
+    let synvoid = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/agent/sites/err-site"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&synvoid)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/agent/sites"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&synvoid)
+        .await;
+
+    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let (controller_base, server) = start_controller(store.clone()).await;
+    let cfg = binder_cfg(&synvoid.uri(), &controller_base);
+    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
+    let carton =
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+
+    let app = build_router(test_state(store.clone()));
+    let body = json!({
+        "name": "x",
+        "tenant": "t1",
+        "artifact_id": "a",
+        "provider": { "type": "process-local" },
+        "labels": { "synvoid.site_id": "err-site" }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/instances")
+        .header("authorization", "Bearer test-api-key")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let created: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let id = created["id"].as_str().unwrap();
+
+    let sse_state = Arc::new(tokio::sync::Mutex::new(BinderLoopState::new()));
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_sse_once(
+            runtime,
+            carton,
+            sse_state,
+            SseSessionParams {
+                events_url: cfg.carton.events_url,
+                api_key: "test-api-key".into(),
+                last_event_id: 0,
+            },
+        ),
+    )
+    .await;
+
+    let instance_id = InstanceId::parse(id).unwrap();
+    assert!(!store.get_instance(&instance_id).await.unwrap().0.live);
+    server.abort();
+}
+
+#[tokio::test]
+async fn fleet_rehash_failure_prevents_live() {
+    let synvoid = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/agent/sites/rehash-site"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&synvoid)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/agent/sites"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data_plane": { "applied": true }
+        })))
+        .mount(&synvoid)
+        .await;
+
+    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let (controller_base, server) = start_controller(store.clone()).await;
+    let mut cfg = binder_cfg(&synvoid.uri(), &controller_base);
+    cfg.fleet.multi_worker_rehash = true;
+    cfg.fleet.fleet_rehash_argv = vec!["/bin/false".into()];
+
+    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
+    let carton =
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+
+    let app = build_router(test_state(store.clone()));
+    let body = json!({
+        "name": "x",
+        "tenant": "t1",
+        "artifact_id": "a",
+        "provider": { "type": "process-local" },
+        "labels": { "synvoid.site_id": "rehash-site" }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/instances")
+        .header("authorization", "Bearer test-api-key")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let id = serde_json::from_slice::<serde_json::Value>(
+        &resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sse_state = Arc::new(tokio::sync::Mutex::new(BinderLoopState::new()));
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_sse_once(
+            runtime,
+            carton,
+            sse_state,
+            SseSessionParams {
+                events_url: cfg.carton.events_url,
+                api_key: "test-api-key".into(),
+                last_event_id: 0,
+            },
+        ),
+    )
+    .await;
+
+    let instance_id = InstanceId::parse(&id).unwrap();
+    assert!(!store.get_instance(&instance_id).await.unwrap().0.live);
+    server.abort();
+}
+
+#[tokio::test]
+async fn binder_sse_events_require_auth() {
+    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let (controller_base, server) = start_controller(store).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{controller_base}/v1/events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    server.abort();
 }

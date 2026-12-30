@@ -18,12 +18,13 @@ pub struct BinderConfig {
 pub struct SynvoidSection {
     #[serde(default = "default_admin_url")]
     pub admin_url: String,
+    /// When set, the binder applies to every POP admin API (agent sites are local-only in SynVoid).
+    #[serde(default)]
+    pub admin_urls: Vec<String>,
     #[serde(default = "default_agent_token_env")]
     pub agent_token_env: String,
     #[serde(default = "default_true")]
     pub upstream_allowlist_check: bool,
-    #[serde(default = "default_ownership_agent_id")]
-    pub ownership_agent_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,17 +55,20 @@ pub struct BehaviorSection {
 pub struct FleetSection {
     #[serde(default)]
     pub multi_worker_rehash: bool,
+    /// Deprecated: use `fleet_rehash_argv` (executed without a shell).
     #[serde(default)]
     pub fleet_rehash_command: Option<String>,
+    #[serde(default)]
+    pub fleet_rehash_argv: Vec<String>,
 }
 
 impl Default for SynvoidSection {
     fn default() -> Self {
         Self {
             admin_url: default_admin_url(),
+            admin_urls: Vec::new(),
             agent_token_env: default_agent_token_env(),
             upstream_allowlist_check: true,
-            ownership_agent_id: default_ownership_agent_id(),
         }
     }
 }
@@ -116,6 +120,29 @@ impl BinderConfig {
             .unwrap_or(self.carton.events_url.trim_end_matches('/'))
             .to_string()
     }
+
+    pub fn synvoid_admin_urls(&self) -> Vec<String> {
+        if !self.synvoid.admin_urls.is_empty() {
+            return self
+                .synvoid
+                .admin_urls
+                .iter()
+                .map(|u| u.trim_end_matches('/').to_string())
+                .collect();
+        }
+        vec![self.synvoid.admin_url.trim_end_matches('/').to_string()]
+    }
+
+    pub fn fleet_rehash_argv(&self) -> Option<Vec<String>> {
+        if !self.fleet.fleet_rehash_argv.is_empty() {
+            return Some(self.fleet.fleet_rehash_argv.clone());
+        }
+        self.fleet.fleet_rehash_command.as_ref().map(|cmd| {
+            cmd.split_whitespace()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        })
+    }
 }
 
 fn default_admin_url() -> String {
@@ -128,13 +155,10 @@ fn default_events_url() -> String {
     "http://127.0.0.1:7443/v1/events".to_string()
 }
 fn default_binder_key_env() -> String {
-    "CARTON_API_KEY".to_string()
+    "CARTON_CONTROLLER_KEY".to_string()
 }
 fn default_binder_auth_key_env() -> String {
     "CARTON_BINDER_KEY".to_string()
-}
-fn default_ownership_agent_id() -> String {
-    "carton-binder".to_string()
 }
 fn default_site_id_label() -> String {
     "synvoid.site_id".to_string()

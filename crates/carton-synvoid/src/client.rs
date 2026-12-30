@@ -1,6 +1,11 @@
+use std::net::IpAddr;
+
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use url::Url;
+
+use crate::http::{default_http_client, validate_site_id};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SynvoidError {
@@ -8,6 +13,8 @@ pub enum SynvoidError {
     Http(#[from] reqwest::Error),
     #[error("api error {status}: {body}")]
     Api { status: u16, body: String },
+    #[error("invalid site id")]
+    InvalidSiteId,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,7 +22,6 @@ pub struct AgentSiteUpsert {
     pub site_id: String,
     pub domains: Vec<String>,
     pub default_upstream: String,
-    pub ownership_agent_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,7 +62,16 @@ impl SynvoidAgentClient {
         Self {
             base: base.into(),
             token: token.into(),
-            http: Client::new(),
+            http: default_http_client(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_http(base: impl Into<String>, token: impl Into<String>, http: Client) -> Self {
+        Self {
+            base: base.into(),
+            token: token.into(),
+            http,
         }
     }
 
@@ -64,12 +79,43 @@ impl SynvoidAgentClient {
         self.base.trim_end_matches('/').to_string()
     }
 
+    fn site_path(&self, site_id: &str) -> Result<String, SynvoidError> {
+        if !validate_site_id(site_id) {
+            return Err(SynvoidError::InvalidSiteId);
+        }
+        Ok(format!("{}/api/agent/sites/{}", self.api_root(), site_id))
+    }
+
+    pub async fn get_site_config(&self, site_id: &str) -> Result<Option<Value>, SynvoidError> {
+        let get_url = self.site_path(site_id)?;
+        let get_resp = self
+            .http
+            .get(&get_url)
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+
+        if get_resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !get_resp.status().is_success() {
+            let status = get_resp.status().as_u16();
+            let body = get_resp.text().await.unwrap_or_default();
+            return Err(SynvoidError::Api { status, body });
+        }
+        let existing: Value = get_resp.json().await?;
+        Ok(existing.get("config").cloned())
+    }
+
     pub async fn upsert_site(
         &self,
         site: &AgentSiteUpsert,
     ) -> Result<SiteRoutingApplyOutcome, SynvoidError> {
         let site_id = &site.site_id;
-        let get_url = format!("{}/api/agent/sites/{}", self.api_root(), site_id);
+        if !validate_site_id(site_id) {
+            return Err(SynvoidError::InvalidSiteId);
+        }
+        let get_url = self.site_path(site_id)?;
         let get_resp = self
             .http
             .get(&get_url)
@@ -96,10 +142,7 @@ impl SynvoidAgentClient {
             {
                 upstream.insert("default".into(), json!(site.default_upstream));
             }
-            return self
-                .put_site_config(site_id, &config)
-                .await
-                .map(|r| r.data_plane);
+            return self.put_site_config(site_id, &config).await;
         }
 
         if get_resp.status().as_u16() != 404 {
@@ -123,12 +166,12 @@ impl SynvoidAgentClient {
         parse_mutation_response(resp).await.map(|r| r.data_plane)
     }
 
-    async fn put_site_config(
+    pub async fn put_site_config(
         &self,
         site_id: &str,
         config: &Value,
-    ) -> Result<AgentSiteMutationResponse, SynvoidError> {
-        let url = format!("{}/api/agent/sites/{}", self.api_root(), site_id);
+    ) -> Result<SiteRoutingApplyOutcome, SynvoidError> {
+        let url = self.site_path(site_id)?;
         let resp = self
             .http
             .put(url)
@@ -136,11 +179,11 @@ impl SynvoidAgentClient {
             .json(&json!({ "config": config }))
             .send()
             .await?;
-        parse_mutation_response(resp).await
+        parse_mutation_response(resp).await.map(|r| r.data_plane)
     }
 
     pub async fn delete_site(&self, site_id: &str) -> Result<(), SynvoidError> {
-        let url = format!("{}/api/agent/sites/{}", self.api_root(), site_id);
+        let url = self.site_path(site_id)?;
         let resp = self
             .http
             .delete(url)
@@ -180,17 +223,45 @@ impl SynvoidAgentClient {
             self.api_root(),
             site_id
         );
+        if !validate_site_id(site_id) {
+            return Err(SynvoidError::InvalidSiteId);
+        }
         let resp = self.http.post(url).bearer_auth(&self.token).send().await?;
         parse_json_response(resp).await
     }
 
-    pub fn validate_upstream_allowlist(url: &str, prefixes: &[&str]) -> bool {
-        prefixes.iter().any(|p| url.starts_with(p))
+    /// Parse upstream URL and ensure host is loopback or on the 10.42.0.0/16 overlay.
+    pub fn validate_upstream_allowlist(url: &str) -> bool {
+        let parsed = match Url::parse(url) {
+            Ok(u) => u,
+            Err(_) => return false,
+        };
+        let host = match parsed.host() {
+            Some(h) => h,
+            None => return false,
+        };
+        match host {
+            url::Host::Domain("localhost") => true,
+            url::Host::Ipv4(ip) => upstream_host_allowed_ip(IpAddr::V4(ip)),
+            url::Host::Ipv6(ip) => ip.is_loopback(),
+            _ => false,
+        }
     }
 
     pub fn preview_site_payload(site: &AgentSiteUpsert) -> Value {
         serde_json::to_value(site).unwrap_or(Value::Null)
     }
+}
+
+fn upstream_host_allowed_ip(ip: IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    let IpAddr::V4(v4) = ip else {
+        return false;
+    };
+    let octets = v4.octets();
+    octets[0] == 10 && octets[1] == 42
 }
 
 async fn parse_mutation_response(
@@ -216,14 +287,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allowlist_prefixes_match_overlay_and_loopback() {
+    fn allowlist_rejects_evil_loopback_prefix() {
         assert!(SynvoidAgentClient::validate_upstream_allowlist(
-            "http://10.42.7.12:8080",
-            &["http://127.0.0.1", "http://10.42."]
+            "http://127.0.0.1:8080"
         ));
         assert!(!SynvoidAgentClient::validate_upstream_allowlist(
-            "http://evil.example:8080",
-            &["http://127.0.0.1", "http://10.42."]
+            "http://127.0.0.1.evil:8080"
+        ));
+        assert!(SynvoidAgentClient::validate_upstream_allowlist(
+            "http://10.42.7.12:8080"
+        ));
+        assert!(!SynvoidAgentClient::validate_upstream_allowlist(
+            "http://evil.example:8080"
         ));
     }
 }

@@ -145,6 +145,14 @@ impl Store for InMemoryStore {
         }
     }
 
+    async fn list_instances(&self) -> Result<Vec<InstanceRecord>, StoreError> {
+        let guard = self
+            .instances
+            .read()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(guard.values().cloned().collect())
+    }
+
     async fn insert_run(&self, record: RunRecord) -> Result<(), StoreError> {
         let id = record.0.id.as_str().to_string();
         self.runs

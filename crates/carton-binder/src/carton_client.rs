@@ -1,6 +1,8 @@
 use carton_core::InstanceId;
-use carton_wire::PatchInstanceRequest;
+use carton_wire::{InstanceResponse, InstanceStatus, PatchInstanceRequest};
 use reqwest::Client;
+
+use carton_synvoid::default_http_client;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CartonClientError {
@@ -13,6 +15,7 @@ pub enum CartonClientError {
 #[derive(Clone)]
 pub struct CartonControllerClient {
     base: String,
+    api_key: String,
     binder_key: String,
     http: Client,
 }
@@ -20,14 +23,55 @@ pub struct CartonControllerClient {
 impl CartonControllerClient {
     pub fn new(
         base: impl Into<String>,
-        _api_key: impl Into<String>,
+        api_key: impl Into<String>,
         binder_key: impl Into<String>,
     ) -> Self {
         Self {
             base: base.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
             binder_key: binder_key.into(),
-            http: Client::new(),
+            http: default_http_client(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_http(
+        base: impl Into<String>,
+        api_key: impl Into<String>,
+        binder_key: impl Into<String>,
+        http: Client,
+    ) -> Self {
+        Self {
+            base: base.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+            binder_key: binder_key.into(),
+            http,
+        }
+    }
+
+    pub async fn get_instance(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<InstanceResponse, CartonClientError> {
+        let url = format!("{}/v1/instances/{}", self.base, instance_id);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.api_key)
+            .send()
+            .await?;
+        parse_json(resp).await
+    }
+
+    pub async fn list_instances(&self) -> Result<Vec<InstanceResponse>, CartonClientError> {
+        let url = format!("{}/v1/instances", self.base);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.api_key)
+            .send()
+            .await?;
+        parse_json(resp).await
     }
 
     pub async fn set_live(
@@ -77,5 +121,22 @@ impl CartonControllerClient {
                 body: resp.text().await.unwrap_or_default(),
             })
         }
+    }
+
+    pub fn instance_ready_for_bind(instance: &InstanceResponse) -> bool {
+        instance.status == InstanceStatus::Ready && !instance.live
+    }
+}
+
+async fn parse_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, CartonClientError> {
+    if resp.status().is_success() {
+        Ok(resp.json().await?)
+    } else {
+        Err(CartonClientError::Api {
+            status: resp.status().as_u16(),
+            body: resp.text().await.unwrap_or_default(),
+        })
     }
 }

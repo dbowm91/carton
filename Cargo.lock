@@ -248,6 +248,7 @@ dependencies = [
  "carton-provider-process",
  "carton-store",
  "carton-wire",
+ "chrono",
  "clap",
  "futures-util",
  "http-body-util",
@@ -278,12 +279,15 @@ dependencies = [
  "carton-events",
  "carton-synvoid",
  "carton-wire",
+ "chrono",
+ "futures-util",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -476,6 +480,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tracing",
+ "url",
 ]
 
 [[package]]

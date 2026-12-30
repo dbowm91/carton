@@ -34,6 +34,7 @@ pub trait Store: Send + Sync {
     async fn insert_instance(&self, record: InstanceRecord) -> Result<(), StoreError>;
     async fn get_instance(&self, id: &InstanceId) -> Result<InstanceRecord, StoreError>;
     async fn update_instance(&self, record: InstanceRecord) -> Result<(), StoreError>;
+    async fn list_instances(&self) -> Result<Vec<InstanceRecord>, StoreError>;
 
     async fn insert_run(&self, record: RunRecord) -> Result<(), StoreError>;
     async fn get_run(&self, id: &RunId) -> Result<RunRecord, StoreError>;
