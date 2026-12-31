@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use carton_config::{load_binder_toml, load_controller_toml, load_node_toml};
-use carton_controller_api::{build_router, ControllerState};
+use carton_controller_api::{build_router, ControllerState, SharedObjectStorage};
 use carton_core::{AppError, AppResult};
+use carton_object_store::FileObjectStorage;
 use carton_store::{open_store, EventRetention};
 use std::time::Duration;
 
@@ -43,12 +44,17 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
     if runtime.overlay_cidr.is_empty() {
         runtime.overlay_cidr = cfg.scheduler.overlay_cidr.clone();
     }
+    let object_store: SharedObjectStorage = Arc::new(
+        FileObjectStorage::open(&runtime.object_store_dir)
+            .map_err(|e| AppError::Config(e.to_string()))?,
+    );
     let providers = Arc::new(
         build_default_registry(cfg.policy.allow_process_local, &runtime)
             .map_err(AppError::Config)?,
     );
     let state = ControllerState::new(
         store,
+        object_store,
         providers,
         api_key,
         binder_api_key,

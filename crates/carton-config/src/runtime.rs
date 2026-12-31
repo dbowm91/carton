@@ -8,6 +8,9 @@ use crate::ConfigError;
 pub struct RuntimeSection {
     #[serde(default = "default_artifact_cache")]
     pub artifact_cache_dir: PathBuf,
+    /// Controller-local content-addressed blob store (phase-2 filesystem backend).
+    #[serde(default = "default_object_store_dir")]
+    pub object_store_dir: PathBuf,
     #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
     #[serde(default = "default_bridge")]
@@ -32,6 +35,7 @@ impl Default for RuntimeSection {
     fn default() -> Self {
         Self {
             artifact_cache_dir: default_artifact_cache(),
+            object_store_dir: default_object_store_dir(),
             state_dir: default_state_dir(),
             bridge_name: default_bridge(),
             overlay_cidr: default_overlay(),
@@ -59,6 +63,7 @@ impl RuntimeSection {
     pub fn from_node(node: &crate::NodeConfig) -> Self {
         Self {
             artifact_cache_dir: PathBuf::from(&node.network.artifact_cache_dir),
+            object_store_dir: default_object_store_dir(),
             state_dir: default_state_dir(),
             bridge_name: node.network.bridge_name.clone(),
             overlay_cidr: node.network.overlay_cidr.clone(),
@@ -74,6 +79,9 @@ impl RuntimeSection {
 
 fn default_artifact_cache() -> PathBuf {
     PathBuf::from("/var/lib/carton/artifacts")
+}
+fn default_object_store_dir() -> PathBuf {
+    PathBuf::from("/var/lib/carton/object-store")
 }
 fn default_state_dir() -> PathBuf {
     PathBuf::from("/var/lib/carton/runtime")

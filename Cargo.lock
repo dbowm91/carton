@@ -273,6 +273,7 @@ dependencies = [
  "carton-events",
  "carton-mcp",
  "carton-node-agent",
+ "carton-object-store",
  "carton-provider",
  "carton-provider-firecracker",
  "carton-provider-process",
@@ -362,6 +363,7 @@ dependencies = [
  "carton-config",
  "carton-core",
  "carton-events",
+ "carton-object-store",
  "carton-provider",
  "carton-scheduler",
  "carton-store",
@@ -436,6 +438,18 @@ version = "0.1.0"
 dependencies = [
  "carton-wire",
  "serde",
+]
+
+[[package]]
+name = "carton-object-store"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hex",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

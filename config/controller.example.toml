@@ -20,6 +20,7 @@ overlay_cidr = "10.42.0.0/16"
 
 [runtime]
 artifact_cache_dir = "/var/lib/carton/artifacts"
+object_store_dir = "/var/lib/carton/object-store"
 state_dir = "/var/lib/carton/runtime"
 bridge_name = "carton0"
 overlay_cidr = "10.42.0.0/16"

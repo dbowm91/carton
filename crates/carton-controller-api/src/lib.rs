@@ -4,4 +4,4 @@ mod router;
 mod state;
 
 pub use router::build_router;
-pub use state::ControllerState;
+pub use state::{ControllerState, SharedObjectStorage};

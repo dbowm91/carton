@@ -1,10 +1,13 @@
+use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use carton_artifact::{register, validate_boot_artifacts, ArtifactError};
 use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 use carton_events::CartonEvent;
+use carton_object_store::ObjectStoreError;
 use carton_provider::CreateContext;
 use carton_scheduler::place_instance;
 use carton_store::{
@@ -27,6 +30,7 @@ pub fn build_router(state: ControllerState) -> Router {
     Router::new()
         .route("/v1/artifacts", post(create_artifact))
         .route("/v1/artifacts/{id}", get(get_artifact))
+        .route("/v1/artifacts/{id}/blob", get(get_artifact_blob))
         .route("/v1/instances", post(create_instance).get(list_instances))
         .route(
             "/v1/instances/{id}",
@@ -68,13 +72,64 @@ async fn create_artifact(
     Json(body): Json<RegisterArtifactRequest>,
 ) -> Result<Json<ArtifactResponse>, StatusCode> {
     require_auth(State(state.clone()), &headers).await?;
-    let resp = register(body).map_err(artifact_status)?;
+    let mut resp = register(body).map_err(artifact_status)?;
+    if let Some(file) = resp
+        .source
+        .get("file")
+        .and_then(|v| v.as_str())
+        .map(std::path::Path::new)
+    {
+        state
+            .object_store
+            .put_file_verified(&resp.digest, file)
+            .await
+            .map_err(object_store_status)?;
+        resp.replication_status = "available".into();
+    }
     state
         .store
         .insert_artifact(ArtifactRecord(resp.clone()))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(resp))
+}
+
+async fn get_artifact_blob(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    let id = ArtifactId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    let rec = state
+        .store
+        .get_artifact(&id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let path = state
+        .object_store
+        .blob_path(&rec.0.digest)
+        .await
+        .map_err(object_store_status)?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut resp = Response::new(Body::from(bytes));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    Ok(resp)
+}
+
+fn object_store_status(err: ObjectStoreError) -> StatusCode {
+    match err {
+        ObjectStoreError::NotFound => StatusCode::NOT_FOUND,
+        ObjectStoreError::DigestMismatch { .. } | ObjectStoreError::InvalidDigest(_) => {
+            StatusCode::BAD_REQUEST
+        }
+        ObjectStoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 async fn get_artifact(

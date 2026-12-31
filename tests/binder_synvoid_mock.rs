@@ -8,8 +8,9 @@ use carton_binder::{
     run_sse_once, BinderLoopState, BinderRuntime, CartonControllerClient, SseSessionParams,
 };
 use carton_config::{BinderConfig, RuntimeSection};
-use carton_controller_api::{build_router, ControllerState};
+use carton_controller_api::{build_router, ControllerState, SharedObjectStorage};
 use carton_core::InstanceId;
+use carton_object_store::FileObjectStorage;
 use carton_provider::ProviderRegistry;
 use carton_provider_process::ProcessLocalProvider;
 use carton_store::{EventRetention, InMemoryStore, SharedStore};
@@ -21,11 +22,19 @@ use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+fn test_object_store() -> SharedObjectStorage {
+    Arc::new(
+        FileObjectStorage::open(std::env::temp_dir().join("carton-binder-test-objects"))
+            .expect("object store"),
+    )
+}
+
 fn test_state(store: SharedStore) -> ControllerState {
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(ProcessLocalProvider));
     ControllerState::new(
         store,
+        test_object_store(),
         Arc::new(registry),
         "test-api-key".into(),
         "test-binder-key".into(),

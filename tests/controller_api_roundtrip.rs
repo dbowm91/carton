@@ -4,7 +4,8 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use carton_config::RuntimeSection;
-use carton_controller_api::{build_router, ControllerState};
+use carton_controller_api::{build_router, ControllerState, SharedObjectStorage};
+use carton_object_store::FileObjectStorage;
 use carton_provider::ProviderRegistry;
 use carton_provider_process::ProcessLocalProvider;
 use carton_store::{InMemoryStore, SharedStore};
@@ -12,11 +13,19 @@ use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+fn test_object_store() -> SharedObjectStorage {
+    Arc::new(
+        FileObjectStorage::open(std::env::temp_dir().join("carton-api-test-objects"))
+            .expect("object store"),
+    )
+}
+
 fn test_state() -> ControllerState {
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(ProcessLocalProvider));
     ControllerState::new(
         Arc::new(InMemoryStore::default()) as SharedStore,
+        test_object_store(),
         Arc::new(registry),
         "test-key".into(),
         "binder-key".into(),
