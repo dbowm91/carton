@@ -2,10 +2,12 @@ use carton_core::ArtifactId;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
     RootfsSnapshot,
+    /// Pinned guest kernel (vmlinux) for Firecracker boot.
+    GuestKernel,
     OciImage,
     WasmModule,
 }
@@ -25,4 +27,7 @@ pub struct ArtifactResponse {
     pub kind: ArtifactKind,
     pub digest: String,
     pub replication_status: String,
+    /// Pull hint: `{ "file": "/path" }` or `{ "https": "https://..." }` (v1).
+    #[serde(default)]
+    pub source: serde_json::Value,
 }

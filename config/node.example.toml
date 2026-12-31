@@ -7,7 +7,16 @@ node_token_env = "CARTON_NODE_TOKEN"
 [provider]
 firecracker_socket = "/run/firecracker.socket"
 require_kvm = true
+use_jailer = true
+# Dev only: skip jailer and run plain firecracker (not for production).
+plain_firecracker = false
+firecracker_bin = "/usr/bin/firecracker"
+jailer_bin = "/usr/bin/jailer"
+jailer_chroot_base = "/srv/jailer"
+jailer_uid = 0
+jailer_gid = 1000
 
 [network]
 bridge_name = "carton0"
 artifact_cache_dir = "/var/lib/carton/artifacts"
+overlay_cidr = "10.42.0.0/16"

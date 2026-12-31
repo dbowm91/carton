@@ -2,7 +2,7 @@ use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use carton_artifact::register_stub;
+use carton_artifact::{register, validate_boot_artifacts, ArtifactError};
 use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 use carton_events::CartonEvent;
 use carton_provider::CreateContext;
@@ -65,7 +65,7 @@ async fn create_artifact(
     Json(body): Json<RegisterArtifactRequest>,
 ) -> Result<Json<ArtifactResponse>, StatusCode> {
     require_auth(State(state.clone()), &headers).await?;
-    let resp = register_stub(body);
+    let resp = register(body).map_err(artifact_status)?;
     state
         .store
         .insert_artifact(ArtifactRecord(resp.clone()))
@@ -103,18 +103,30 @@ async fn create_instance(
     let id = InstanceId::new_random();
     let mut status = InstanceStatus::Pending;
     let mut endpoints = vec![];
+    let mut provider_job_id = None;
+
+    let boot = resolve_boot_artifacts(&state, &body).await?;
+    let mut labels = body.labels.clone();
+    labels.insert(
+        "carton.provider_type".into(),
+        body.provider.provider_type.clone(),
+    );
 
     if let Ok(provider) = state.providers.get_for_spec(&body.provider) {
         if provider.validate(&body.provider).is_ok() {
             let ctx = CreateContext {
                 tenant: body.tenant.clone(),
                 name: body.name.clone(),
+                instance_id: id.as_str().to_string(),
                 provider: body.provider.clone(),
                 expose_port: body.network.expose_port,
+                resources: body.resources.clone(),
+                boot,
             };
-            if let Ok((_, eps)) = provider.create(ctx).await {
+            if let Ok((job, eps)) = provider.create(ctx).await {
                 status = InstanceStatus::Ready;
                 endpoints = eps;
+                provider_job_id = Some(job.id.0);
             } else {
                 status = InstanceStatus::Failed;
             }
@@ -129,7 +141,8 @@ async fn create_instance(
         live: false,
         endpoints,
         health: None,
-        labels: body.labels.clone(),
+        labels,
+        provider_job_id,
     };
     state
         .store
@@ -193,6 +206,7 @@ async fn stop_instance(
         .get_instance(&id)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
+    teardown_provider_job(&state, &rec.0).await;
     rec.0.status = InstanceStatus::Stopped;
     state
         .store
@@ -215,6 +229,7 @@ async fn delete_instance(
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
     let labels = rec.0.labels.clone();
+    teardown_provider_job(&state, &rec.0).await;
     rec.0.live = false;
     rec.0.status = InstanceStatus::Stopped;
     state
@@ -396,6 +411,80 @@ async fn binder_apply_failed(
 async fn emit_event(state: &ControllerState, event: CartonEvent) {
     if let Err(err) = state.store.append_event(event).await {
         tracing::warn!(%err, "failed to append lifecycle event");
+    }
+}
+
+fn artifact_status(err: ArtifactError) -> StatusCode {
+    match err {
+        ArtifactError::Validation(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+async fn resolve_boot_artifacts(
+    state: &ControllerState,
+    body: &CreateInstanceRequest,
+) -> Result<Option<carton_provider::BootArtifactPaths>, StatusCode> {
+    if body.provider.provider_type != "local-firecracker" {
+        return Ok(None);
+    }
+    if body.kernel_artifact_id.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let root_id = ArtifactId::parse(&body.artifact_id).ok_or(StatusCode::BAD_REQUEST)?;
+    let kernel_id = ArtifactId::parse(&body.kernel_artifact_id).ok_or(StatusCode::BAD_REQUEST)?;
+    let root_rec = state
+        .store
+        .get_artifact(&root_id)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let kernel_rec = state
+        .store
+        .get_artifact(&kernel_id)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    validate_boot_artifacts(&root_rec.0, &kernel_rec.0).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let cache = state.runtime.artifact_cache_dir.clone();
+    let root_artifact = root_rec.0.clone();
+    let root_path =
+        tokio::task::spawn_blocking(move || carton_artifact::ensure_cached(&cache, &root_artifact))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| StatusCode::FAILED_DEPENDENCY)?;
+    let cache = state.runtime.artifact_cache_dir.clone();
+    let kernel_artifact = kernel_rec.0.clone();
+    let kernel_path = tokio::task::spawn_blocking(move || {
+        carton_artifact::ensure_cached(&cache, &kernel_artifact)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::FAILED_DEPENDENCY)?;
+
+    Ok(Some(carton_provider::BootArtifactPaths {
+        kernel: kernel_path,
+        rootfs: root_path,
+    }))
+}
+
+async fn teardown_provider_job(state: &ControllerState, inst: &InstanceResponse) {
+    let Some(job_id) = inst.provider_job_id.as_ref() else {
+        return;
+    };
+    let provider_type = inst
+        .labels
+        .get("carton.provider_type")
+        .cloned()
+        .unwrap_or_else(|| "local-firecracker".into());
+    let spec = carton_wire::ProviderRef {
+        provider_type,
+        preferences: serde_json::Value::Null,
+    };
+    if let Ok(provider) = state.providers.get_for_spec(&spec) {
+        let job = carton_provider::ProviderJobId(job_id.clone());
+        if let Err(err) = provider.delete(&job).await {
+            tracing::warn!(%err, job_id, "provider delete failed");
+        }
     }
 }
 

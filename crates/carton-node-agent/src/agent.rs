@@ -60,8 +60,11 @@ impl NodeAgent {
         let ctx = CreateContext {
             tenant: "node".into(),
             name: cmd.instance_id.clone(),
+            instance_id: cmd.instance_id.clone(),
             provider: spec,
             expose_port: cmd.expose_port,
+            resources: Default::default(),
+            boot: None,
         };
         let (_, endpoints) = provider.create(ctx).await.map_err(|e| e.to_string())?;
         Ok(StartInstanceResult { endpoints })

@@ -28,6 +28,20 @@ pub struct NodeProviderSection {
     pub firecracker_socket: String,
     #[serde(default = "default_require_kvm")]
     pub require_kvm: bool,
+    #[serde(default = "default_true")]
+    pub use_jailer: bool,
+    #[serde(default = "default_false")]
+    pub plain_firecracker: bool,
+    #[serde(default = "default_firecracker_bin")]
+    pub firecracker_bin: String,
+    #[serde(default = "default_jailer_bin")]
+    pub jailer_bin: String,
+    #[serde(default = "default_jailer_chroot")]
+    pub jailer_chroot_base: String,
+    #[serde(default)]
+    pub jailer_uid: u32,
+    #[serde(default = "default_jailer_gid")]
+    pub jailer_gid: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +50,8 @@ pub struct NodeNetworkSection {
     pub bridge_name: String,
     #[serde(default = "default_artifact_cache")]
     pub artifact_cache_dir: String,
+    #[serde(default = "default_overlay")]
+    pub overlay_cidr: String,
 }
 
 impl Default for NodeConfig {
@@ -63,6 +79,13 @@ impl Default for NodeProviderSection {
         Self {
             firecracker_socket: default_firecracker_socket(),
             require_kvm: default_require_kvm(),
+            use_jailer: default_true(),
+            plain_firecracker: default_false(),
+            firecracker_bin: default_firecracker_bin(),
+            jailer_bin: default_jailer_bin(),
+            jailer_chroot_base: default_jailer_chroot(),
+            jailer_uid: 0,
+            jailer_gid: default_jailer_gid(),
         }
     }
 }
@@ -72,6 +95,7 @@ impl Default for NodeNetworkSection {
         Self {
             bridge_name: default_bridge(),
             artifact_cache_dir: default_artifact_cache(),
+            overlay_cidr: default_overlay(),
         }
     }
 }
@@ -105,4 +129,25 @@ fn default_bridge() -> String {
 }
 fn default_artifact_cache() -> String {
     "/var/lib/carton/artifacts".to_string()
+}
+fn default_overlay() -> String {
+    "10.42.0.0/16".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_false() -> bool {
+    false
+}
+fn default_firecracker_bin() -> String {
+    "/usr/bin/firecracker".to_string()
+}
+fn default_jailer_bin() -> String {
+    "/usr/bin/jailer".to_string()
+}
+fn default_jailer_chroot() -> String {
+    "/srv/jailer".to_string()
+}
+fn default_jailer_gid() -> u32 {
+    1000
 }

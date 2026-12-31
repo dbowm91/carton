@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use carton_config::RuntimeSection;
 use carton_provider::ProviderRegistry;
 use carton_store::InMemoryStore;
 
@@ -11,6 +12,7 @@ pub struct ControllerState {
     pub binder_api_key: String,
     pub allow_process_local: bool,
     pub untrusted_requires_microvm: bool,
+    pub runtime: RuntimeSection,
 }
 
 impl ControllerState {
@@ -21,6 +23,7 @@ impl ControllerState {
         binder_api_key: String,
         allow_process_local: bool,
         untrusted_requires_microvm: bool,
+        runtime: RuntimeSection,
     ) -> Self {
         Self {
             store,
@@ -29,6 +32,7 @@ impl ControllerState {
             binder_api_key,
             allow_process_local,
             untrusted_requires_microvm,
+            runtime,
         }
     }
 }
