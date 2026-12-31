@@ -5,7 +5,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 use carton_events::{CartonEvent, StoredEvent};
-use carton_wire::{ArtifactKind, ArtifactResponse, InstanceResponse, InstanceStatus};
+use carton_wire::{
+    ArtifactKind, ArtifactResponse, CreateInstanceRequest, InstanceResponse, InstanceStatus,
+};
 use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
 use sqlx::postgres::PgPoolOptions;
@@ -13,10 +15,12 @@ use sqlx::PgPool;
 use tokio::sync::broadcast;
 
 use crate::events::{clamp_event_list_limit, EventRetention};
+use crate::placement::{pick_node_id, placement_needs};
 use crate::traits::{
     ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, RunRecord,
-    SessionRecord, Store, StoreError,
+    SessionRecord, Store, StoreError, INSTANCE_DELETED_LABEL,
 };
+use crate::{PLACEMENT_MEM_MB_LABEL, PLACEMENT_VCPU_LABEL};
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
@@ -649,23 +653,21 @@ impl Store for PostgresStore {
         id: &InstanceId,
         event: CartonEvent,
     ) -> Result<(), StoreError> {
-        use crate::traits::INSTANCE_DELETED_LABEL;
-
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let row: Option<(JsonValue,)> = sqlx::query_as(
+        let row: Option<(Option<String>, JsonValue)> = sqlx::query_as(
             r#"
-            SELECT labels FROM instances WHERE id = $1 FOR UPDATE
+            SELECT node_id, labels FROM instances WHERE id = $1 FOR UPDATE
             "#,
         )
         .bind(id.as_str())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let Some((labels,)) = row else {
+        let Some((node_id, labels)) = row else {
             return Err(StoreError::NotFound);
         };
         if labels.get(INSTANCE_DELETED_LABEL).and_then(|v| v.as_str()) == Some("true") {
@@ -673,6 +675,38 @@ impl Store for PostgresStore {
                 .await
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
             return Ok(());
+        }
+        let labels_map: std::collections::HashMap<String, String> =
+            serde_json::from_value(labels.clone()).unwrap_or_default();
+        if labels_map.contains_key(PLACEMENT_VCPU_LABEL) {
+            let nid = node_id.unwrap_or_else(|| "process-local".into());
+            if nid != "process-local" {
+                let vcpu: i32 = labels_map
+                    .get(PLACEMENT_VCPU_LABEL)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let mem: i32 = labels_map
+                    .get(PLACEMENT_MEM_MB_LABEL)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if vcpu > 0 && mem > 0 {
+                    sqlx::query(
+                        r#"
+                        UPDATE nodes SET
+                            vcpu_reserved = GREATEST(0, vcpu_reserved - $2),
+                            mem_mb_reserved = GREATEST(0, mem_mb_reserved - $3),
+                            instances_running = GREATEST(0, instances_running - 1)
+                        WHERE host_id = $1
+                        "#,
+                    )
+                    .bind(&nid)
+                    .bind(vcpu)
+                    .bind(mem)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                }
+            }
         }
         let affected = sqlx::query(
             r#"
@@ -754,14 +788,262 @@ impl Store for PostgresStore {
         let count: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(*)::bigint FROM instances
-            WHERE tenant = $1 AND status NOT IN ('failed', 'stopped')
+            WHERE tenant = $1
+              AND status NOT IN ('failed', 'stopped')
+              AND COALESCE(labels->>$2, '') != 'true'
             "#,
         )
         .bind(tenant)
+        .bind(INSTANCE_DELETED_LABEL)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(count as u32)
+    }
+
+    async fn place_and_insert_instance(
+        &self,
+        max_instances_per_tenant: u32,
+        connected_host_ids: &[String],
+        allow_process_local_fallback: bool,
+        body: &CreateInstanceRequest,
+        instance: InstanceRecord,
+    ) -> Result<String, StoreError> {
+        use crate::traits::INSTANCE_DELETED_LABEL;
+
+        let (vcpu_need, mem_need) = placement_needs(body);
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&body.tenant)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        if max_instances_per_tenant > 0 {
+            let count: i64 = sqlx::query_scalar(
+                r#"
+                SELECT COUNT(*)::bigint FROM instances
+                WHERE tenant = $1
+                  AND status NOT IN ('failed', 'stopped')
+                  AND COALESCE(labels->>$2, '') != 'true'
+                "#,
+            )
+            .bind(&body.tenant)
+            .bind(INSTANCE_DELETED_LABEL)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            if count >= i64::from(max_instances_per_tenant) {
+                return Err(StoreError::Conflict("tenant instance limit".into()));
+            }
+        }
+
+        let node_rows: Vec<(
+            String,
+            bool,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            bool,
+            DateTime<Utc>,
+            Option<String>,
+        )> = sqlx::query_as(
+            r#"
+            SELECT host_id, kvm, vcpu_free, mem_mb_free, vcpu_reserved, mem_mb_reserved,
+                   instances_running, schedulable, last_seen, token_hash
+            FROM nodes
+            FOR UPDATE
+            "#,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        let nodes: Vec<NodeRecord> = node_rows
+            .into_iter()
+            .map(
+                |(
+                    host_id,
+                    kvm,
+                    vcpu_free,
+                    mem_mb_free,
+                    vcpu_reserved,
+                    mem_mb_reserved,
+                    instances_running,
+                    schedulable,
+                    last_seen,
+                    token_hash,
+                )| NodeRecord {
+                    host_id,
+                    kvm,
+                    vcpu_free: vcpu_free as u32,
+                    mem_mb_free: mem_mb_free as u32,
+                    vcpu_reserved: vcpu_reserved as u32,
+                    mem_mb_reserved: mem_mb_reserved as u32,
+                    instances_running: instances_running as u32,
+                    schedulable,
+                    last_seen,
+                    token_hash,
+                },
+            )
+            .collect();
+
+        let node_id = pick_node_id(
+            body,
+            connected_host_ids,
+            allow_process_local_fallback,
+            &nodes,
+        )?;
+
+        let mut labels = serde_json::to_value(&instance.0.labels)
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if let Some(obj) = labels.as_object_mut() {
+            obj.insert(
+                PLACEMENT_VCPU_LABEL.into(),
+                serde_json::Value::String(vcpu_need.to_string()),
+            );
+            obj.insert(
+                PLACEMENT_MEM_MB_LABEL.into(),
+                serde_json::Value::String(mem_need.to_string()),
+            );
+        }
+
+        if node_id != "process-local" {
+            let updated = sqlx::query(
+                r#"
+                UPDATE nodes SET
+                    vcpu_reserved = vcpu_reserved + $2,
+                    mem_mb_reserved = mem_mb_reserved + $3,
+                    instances_running = instances_running + 1
+                WHERE host_id = $1
+                  AND schedulable
+                  AND (vcpu_free - vcpu_reserved) >= $2
+                  AND (mem_mb_free - mem_mb_reserved) >= $3
+                "#,
+            )
+            .bind(&node_id)
+            .bind(vcpu_need as i32)
+            .bind(mem_need as i32)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?
+            .rows_affected();
+            if updated == 0 {
+                return Err(StoreError::Conflict("node capacity exhausted".into()));
+            }
+        }
+
+        let resp = &instance.0;
+        let endpoints = serde_json::to_value(&resp.endpoints)
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        sqlx::query(
+            r#"
+            INSERT INTO instances (
+                id, tenant, node_id, status, live, endpoints, health, labels, provider_job_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            "#,
+        )
+        .bind(resp.id.as_str())
+        .bind(&resp.tenant)
+        .bind(&node_id)
+        .bind(instance_status_str(&resp.status))
+        .bind(resp.live)
+        .bind(endpoints)
+        .bind(
+            resp.health
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|e| StoreError::Internal(e.to_string()))?,
+        )
+        .bind(labels)
+        .bind(&resp.provider_job_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(node_id)
+    }
+
+    async fn release_instance_placement(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let row: Option<(Option<String>, JsonValue)> = sqlx::query_as(
+            r#"
+            SELECT node_id, labels FROM instances WHERE id = $1 FOR UPDATE
+            "#,
+        )
+        .bind(instance_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let Some((node_id, labels)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        let labels_map: std::collections::HashMap<String, String> =
+            serde_json::from_value(labels).unwrap_or_default();
+        if !labels_map.contains_key(PLACEMENT_VCPU_LABEL) {
+            tx.commit()
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            return Ok(());
+        }
+        let node_id = node_id.unwrap_or_else(|| "process-local".into());
+        if node_id != "process-local" {
+            let vcpu: i32 = labels_map
+                .get(PLACEMENT_VCPU_LABEL)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let mem: i32 = labels_map
+                .get(PLACEMENT_MEM_MB_LABEL)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if vcpu > 0 && mem > 0 {
+                sqlx::query(
+                    r#"
+                    UPDATE nodes SET
+                        vcpu_reserved = GREATEST(0, vcpu_reserved - $2),
+                        mem_mb_reserved = GREATEST(0, mem_mb_reserved - $3),
+                        instances_running = GREATEST(0, instances_running - 1)
+                    WHERE host_id = $1
+                    "#,
+                )
+                .bind(&node_id)
+                .bind(vcpu)
+                .bind(mem)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            }
+        }
+        sqlx::query(
+            r#"
+            UPDATE instances SET labels = labels - $2 - $3 WHERE id = $1
+            "#,
+        )
+        .bind(instance_id.as_str())
+        .bind(PLACEMENT_VCPU_LABEL)
+        .bind(PLACEMENT_MEM_MB_LABEL)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
     }
 
     async fn insert_run(&self, record: RunRecord) -> Result<(), StoreError> {
@@ -832,9 +1114,9 @@ impl Store for PostgresStore {
         sqlx::query(
             r#"
             INSERT INTO nodes (
-                host_id, kvm, vcpu_free, mem_mb_free, instances_running,
-                schedulable, last_seen, token_hash
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                host_id, kvm, vcpu_free, mem_mb_free, vcpu_reserved, mem_mb_reserved,
+                instances_running, schedulable, last_seen, token_hash
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (host_id) DO UPDATE SET
                 kvm = EXCLUDED.kvm,
                 vcpu_free = EXCLUDED.vcpu_free,
@@ -849,6 +1131,8 @@ impl Store for PostgresStore {
         .bind(node.kvm)
         .bind(node.vcpu_free as i32)
         .bind(node.mem_mb_free as i32)
+        .bind(node.vcpu_reserved as i32)
+        .bind(node.mem_mb_reserved as i32)
         .bind(node.instances_running as i32)
         .bind(node.schedulable)
         .bind(node.last_seen)
@@ -860,9 +1144,20 @@ impl Store for PostgresStore {
     }
 
     async fn get_node(&self, host_id: &str) -> Result<NodeRecord, StoreError> {
-        let row: Option<(bool, i32, i32, i32, bool, DateTime<Utc>, Option<String>)> = sqlx::query_as(
+        let row: Option<(
+            bool,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            bool,
+            DateTime<Utc>,
+            Option<String>,
+        )> = sqlx::query_as(
             r#"
-            SELECT kvm, vcpu_free, mem_mb_free, instances_running, schedulable, last_seen, token_hash
+            SELECT kvm, vcpu_free, mem_mb_free, vcpu_reserved, mem_mb_reserved,
+                   instances_running, schedulable, last_seen, token_hash
             FROM nodes WHERE host_id = $1
             "#,
         )
@@ -874,6 +1169,8 @@ impl Store for PostgresStore {
             kvm,
             vcpu_free,
             mem_mb_free,
+            vcpu_reserved,
+            mem_mb_reserved,
             instances_running,
             schedulable,
             last_seen,
@@ -887,6 +1184,8 @@ impl Store for PostgresStore {
             kvm,
             vcpu_free: vcpu_free as u32,
             mem_mb_free: mem_mb_free as u32,
+            vcpu_reserved: vcpu_reserved as u32,
+            mem_mb_reserved: mem_mb_reserved as u32,
             instances_running: instances_running as u32,
             schedulable,
             last_seen,
@@ -901,13 +1200,15 @@ impl Store for PostgresStore {
             i32,
             i32,
             i32,
+            i32,
+            i32,
             bool,
             DateTime<Utc>,
             Option<String>,
         )> = sqlx::query_as(
             r#"
-                SELECT host_id, kvm, vcpu_free, mem_mb_free, instances_running,
-                       schedulable, last_seen, token_hash
+                SELECT host_id, kvm, vcpu_free, mem_mb_free, vcpu_reserved, mem_mb_reserved,
+                       instances_running, schedulable, last_seen, token_hash
                 FROM nodes ORDER BY host_id
                 "#,
         )
@@ -922,6 +1223,8 @@ impl Store for PostgresStore {
                     kvm,
                     vcpu_free,
                     mem_mb_free,
+                    vcpu_reserved,
+                    mem_mb_reserved,
                     instances_running,
                     schedulable,
                     last_seen,
@@ -932,6 +1235,8 @@ impl Store for PostgresStore {
                         kvm,
                         vcpu_free: vcpu_free as u32,
                         mem_mb_free: mem_mb_free as u32,
+                        vcpu_reserved: vcpu_reserved as u32,
+                        mem_mb_reserved: mem_mb_reserved as u32,
                         instances_running: instances_running as u32,
                         schedulable,
                         last_seen,

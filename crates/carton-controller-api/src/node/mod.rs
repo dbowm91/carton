@@ -1,7 +1,7 @@
 mod hub;
 mod ws;
 
-pub use hub::NodeHub;
+pub use hub::{HubOutbound, NodeHub};
 pub use ws::node_connect_ws;
 
 pub(crate) use ws::run_node_watchdog;

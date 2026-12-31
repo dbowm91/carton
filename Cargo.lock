@@ -550,6 +550,7 @@ dependencies = [
  "async-trait",
  "carton-core",
  "carton-events",
+ "carton-scheduler",
  "carton-wire",
  "chrono",
  "serde_json",

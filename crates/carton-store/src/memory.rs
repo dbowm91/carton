@@ -9,11 +9,15 @@ use tokio::sync::broadcast;
 use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 
 use crate::events::{clamp_event_list_limit, event_age, EventRetention};
+use crate::placement::{
+    active_tenant_instance_count, pick_node_id, placement_needs, release_from_labels,
+    reserve_on_node, stamp_placement_labels,
+};
 use crate::traits::{
     ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, RunRecord,
     SessionRecord, Store, StoreError, INSTANCE_DELETED_LABEL,
 };
-use carton_wire::InstanceStatus;
+use carton_wire::{CreateInstanceRequest, InstanceStatus};
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
@@ -251,18 +255,30 @@ impl Store for InMemoryStore {
             .instances
             .write()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let mut node_guard = self
+            .nodes
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
         let Some(rec) = guard_map.get_mut(&key) else {
             return Err(StoreError::NotFound);
         };
         if rec.0.labels.get(INSTANCE_DELETED_LABEL) == Some(&"true".into()) {
             return Ok(());
         }
+        let node_id = rec
+            .0
+            .node_id
+            .clone()
+            .unwrap_or_else(|| "process-local".into());
+        let labels = rec.0.labels.clone();
+        release_from_labels(&mut node_guard, &node_id, &labels);
         rec.0.status = InstanceStatus::Stopped;
         rec.0.live = false;
         rec.0
             .labels
             .insert(INSTANCE_DELETED_LABEL.into(), "true".into());
         drop(guard_map);
+        drop(node_guard);
         self.append_event_inner(event)?;
         Ok(())
     }
@@ -296,15 +312,84 @@ impl Store for InMemoryStore {
             .instances
             .read()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let count = guard
-            .values()
-            .filter(|r| {
-                r.0.tenant == tenant
-                    && r.0.status != InstanceStatus::Failed
-                    && r.0.status != InstanceStatus::Stopped
-            })
-            .count() as u32;
-        Ok(count)
+        Ok(active_tenant_instance_count(
+            guard.values().cloned(),
+            tenant,
+        ))
+    }
+
+    async fn place_and_insert_instance(
+        &self,
+        max_instances_per_tenant: u32,
+        connected_host_ids: &[String],
+        allow_process_local_fallback: bool,
+        body: &CreateInstanceRequest,
+        mut instance: InstanceRecord,
+    ) -> Result<String, StoreError> {
+        let (vcpu_need, mem_need) = placement_needs(body);
+        let mut inst_guard = self
+            .instances
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let mut node_guard = self
+            .nodes
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+
+        if max_instances_per_tenant > 0 {
+            let count = active_tenant_instance_count(inst_guard.values().cloned(), &body.tenant);
+            if count >= max_instances_per_tenant {
+                return Err(StoreError::Conflict("tenant instance limit".into()));
+            }
+        }
+
+        let node_list: Vec<NodeRecord> = node_guard.values().cloned().collect();
+        let node_id = pick_node_id(
+            body,
+            connected_host_ids,
+            allow_process_local_fallback,
+            &node_list,
+        )?;
+
+        if node_id != "process-local" {
+            let Some(node) = node_guard.get_mut(&node_id) else {
+                return Err(StoreError::Conflict("placement node missing".into()));
+            };
+            reserve_on_node(node, vcpu_need, mem_need)?;
+        }
+
+        instance.0.node_id = Some(node_id.clone());
+        stamp_placement_labels(&mut instance, vcpu_need, mem_need);
+        inst_guard.insert(instance.0.id.as_str().to_string(), instance);
+        Ok(node_id)
+    }
+
+    async fn release_instance_placement(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
+        let key = instance_id.as_str().to_string();
+        let mut inst_guard = self
+            .instances
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let mut node_guard = self
+            .nodes
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let Some(rec) = inst_guard.get_mut(&key) else {
+            return Err(StoreError::NotFound);
+        };
+        if !rec.0.labels.contains_key(crate::PLACEMENT_VCPU_LABEL) {
+            return Ok(());
+        }
+        let node_id = rec
+            .0
+            .node_id
+            .clone()
+            .unwrap_or_else(|| "process-local".into());
+        let labels = rec.0.labels.clone();
+        release_from_labels(&mut node_guard, &node_id, &labels);
+        rec.0.labels.remove(crate::PLACEMENT_VCPU_LABEL);
+        rec.0.labels.remove(crate::PLACEMENT_MEM_MB_LABEL);
+        Ok(())
     }
 
     async fn insert_run(&self, record: RunRecord) -> Result<(), StoreError> {
@@ -353,10 +438,26 @@ impl Store for InMemoryStore {
     }
 
     async fn upsert_node(&self, node: NodeRecord) -> Result<(), StoreError> {
-        self.nodes
+        let mut guard = self
+            .nodes
             .write()
-            .map_err(|e| StoreError::Internal(e.to_string()))?
-            .insert(node.host_id.clone(), node);
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        match guard.get_mut(&node.host_id) {
+            Some(existing) => {
+                existing.kvm = node.kvm;
+                existing.vcpu_free = node.vcpu_free;
+                existing.mem_mb_free = node.mem_mb_free;
+                existing.instances_running = node.instances_running;
+                existing.schedulable = node.schedulable;
+                existing.last_seen = node.last_seen;
+                if node.token_hash.is_some() {
+                    existing.token_hash = node.token_hash;
+                }
+            }
+            None => {
+                guard.insert(node.host_id.clone(), node);
+            }
+        }
         Ok(())
     }
 

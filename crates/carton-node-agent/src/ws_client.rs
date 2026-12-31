@@ -13,11 +13,17 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::agent::NodeCommandHandler;
 
 fn is_loopback_host(host: &str) -> bool {
-    let host = host.to_lowercase();
-    host.starts_with("127.0.0.1")
-        || host.starts_with("localhost")
-        || host.starts_with("[::1]")
-        || host == "::1"
+    let host = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    if let Ok(socket) = host.parse::<std::net::SocketAddr>() {
+        return socket.ip().is_loopback();
+    }
+    false
 }
 
 fn loopback_allows_ws(url: &str) -> bool {
@@ -80,11 +86,13 @@ pub async fn run_connect_loop(
     let mut backoff = Duration::from_secs(1);
     loop {
         match connect_once(&cfg, &token, &url, providers.clone(), handler.clone()).await {
-            Ok(()) => backoff = Duration::from_secs(1),
-            Err(e) => tracing::warn!(%e, "node websocket session ended"),
+            Ok(()) => tracing::debug!("node websocket session ended cleanly"),
+            Err(e) => {
+                tracing::warn!(%e, "node websocket session ended");
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
         }
         tokio::time::sleep(jittered_backoff(backoff)).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 }
 

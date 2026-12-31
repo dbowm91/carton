@@ -12,6 +12,8 @@ pub struct NodeConfig {
     pub provider: NodeProviderSection,
     #[serde(default)]
     pub network: NodeNetworkSection,
+    #[serde(default)]
+    pub capacity: NodeCapacitySection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +50,30 @@ pub struct NodeProviderSection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeCapacitySection {
+    /// vCPUs held back for the host OS (not advertised to the controller).
+    #[serde(default)]
+    pub reserve_vcpu: u32,
+    /// MiB held back for the host OS.
+    #[serde(default = "default_reserve_mem_mb")]
+    pub reserve_mem_mb: u32,
+    /// Optional fixed capacity instead of detecting from the host.
+    pub vcpu_override: Option<u32>,
+    pub mem_mb_override: Option<u32>,
+}
+
+impl Default for NodeCapacitySection {
+    fn default() -> Self {
+        Self {
+            reserve_vcpu: 0,
+            reserve_mem_mb: default_reserve_mem_mb(),
+            vcpu_override: None,
+            mem_mb_override: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeNetworkSection {
     #[serde(default = "default_bridge")]
     pub bridge_name: String,
@@ -64,8 +90,13 @@ impl Default for NodeConfig {
             controller: ControllerReachSection::default(),
             provider: NodeProviderSection::default(),
             network: NodeNetworkSection::default(),
+            capacity: NodeCapacitySection::default(),
         }
     }
+}
+
+fn default_reserve_mem_mb() -> u32 {
+    1024
 }
 
 impl Default for ControllerReachSection {

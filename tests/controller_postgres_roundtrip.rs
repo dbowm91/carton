@@ -103,6 +103,8 @@ async fn postgres_persists_instances_and_outbox_across_reconnect() {
             kvm: true,
             vcpu_free: 8,
             mem_mb_free: 16_384,
+            vcpu_reserved: 0,
+            mem_mb_reserved: 0,
             instances_running: 1,
             schedulable: true,
             last_seen: Utc::now(),

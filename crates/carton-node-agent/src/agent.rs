@@ -69,11 +69,12 @@ impl NodeAgent {
 
 #[async_trait::async_trait]
 impl NodeCommandHandler for NodeAgent {
-    fn heartbeat_snapshot(&self, _cfg: &NodeConfig) -> NodeHeartbeat {
+    fn heartbeat_snapshot(&self, cfg: &NodeConfig) -> NodeHeartbeat {
+        let (vcpu_free, mem_mb_free) = crate::capacity::heartbeat_capacity(cfg);
         NodeHeartbeat {
             kvm: kvm_available(),
-            vcpu_free: 8,
-            mem_mb_free: 16_384,
+            vcpu_free,
+            mem_mb_free,
             instances_running: 0,
         }
     }

@@ -8,6 +8,7 @@ description = "Persistence traits and Postgres backing for Carton"
 [dependencies]
 async-trait = { workspace = true }
 carton-core = { workspace = true }
+carton-scheduler = { workspace = true }
 carton-events = { workspace = true }
 carton-wire = { workspace = true }
 chrono = { workspace = true }

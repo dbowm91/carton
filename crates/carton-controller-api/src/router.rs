@@ -9,7 +9,6 @@ use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 use carton_events::CartonEvent;
 use carton_object_store::ObjectStoreError;
 use carton_provider::CreateContext;
-use carton_scheduler::{place_instance, PlacementError, SchedulerNode};
 use carton_store::{
     ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, RunRecord,
     SessionRecord, StoreError, INSTANCE_DELETED_LABEL,
@@ -120,6 +119,8 @@ async fn enroll_node(
         kvm: false,
         vcpu_free: 0,
         mem_mb_free: 0,
+        vcpu_reserved: 0,
+        mem_mb_reserved: 0,
         instances_running: 0,
         schedulable: false,
         last_seen: Utc::now(),
@@ -156,6 +157,7 @@ async fn rotate_node_token(
         .upsert_node(node)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.nodes.disconnect_host(&host_id).await;
     Ok(Json(EnrollNodeResponse { host_id, token }))
 }
 
@@ -296,9 +298,6 @@ async fn create_instance(
 ) -> Result<Json<InstanceResponse>, StatusCode> {
     require_auth(State(state.clone()), &headers).await?;
     enforce_policy(&state, &body.provider.provider_type)?;
-    enforce_tenant_limit(&state, &body.tenant).await?;
-
-    let node_id = resolve_placement(&state, &body).await?;
 
     let id = InstanceId::new_random();
     let boot = resolve_boot_artifacts(&state, &body).await?;
@@ -312,7 +311,7 @@ async fn create_instance(
     let pending = InstanceResponse {
         id: id.clone(),
         tenant: body.tenant.clone(),
-        node_id: Some(node_id),
+        node_id: None,
         status: InstanceStatus::Pending,
         live: false,
         endpoints: vec![],
@@ -320,13 +319,25 @@ async fn create_instance(
         labels: labels.clone(),
         provider_job_id: None,
     };
-    state
+    let connected = state.nodes.connected_host_ids().await;
+    let node_id = state
         .store
-        .insert_instance(InstanceRecord(pending.clone()))
+        .place_and_insert_instance(
+            state.max_instances_per_tenant,
+            &connected,
+            state.allow_process_local,
+            &body,
+            InstanceRecord(pending.clone()),
+        )
         .await
-        .map_err(store_err_status)?;
+        .map_err(|e| match e {
+            StoreError::Conflict(msg) if msg.contains("tenant") => StatusCode::FORBIDDEN,
+            StoreError::Conflict(_) => StatusCode::SERVICE_UNAVAILABLE,
+            _ => store_err_status(e),
+        })?;
 
     let mut resp = pending;
+    resp.node_id = Some(node_id);
     if let Ok(provider) = state.providers.get_for_spec(&body.provider) {
         if provider.validate(&body.provider).is_ok() {
             let ctx = CreateContext {
@@ -379,7 +390,12 @@ async fn create_instance(
             .store
             .replace_instance_guarded(InstanceWriteGuard::NotStopped, InstanceRecord(resp), None)
             .await;
+        let _ = state.store.release_instance_placement(&id).await;
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    if resp.status == InstanceStatus::Failed {
+        let _ = state.store.release_instance_placement(&id).await;
     }
 
     Ok(Json(resp))
@@ -715,57 +731,4 @@ fn enforce_policy(state: &ControllerState, provider_type: &str) -> Result<(), St
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
-}
-
-async fn enforce_tenant_limit(state: &ControllerState, tenant: &str) -> Result<(), StatusCode> {
-    if state.max_instances_per_tenant == 0 {
-        return Ok(());
-    }
-    let count = state
-        .store
-        .count_instances_for_tenant(tenant)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if count >= state.max_instances_per_tenant {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    Ok(())
-}
-
-async fn resolve_placement(
-    state: &ControllerState,
-    body: &CreateInstanceRequest,
-) -> Result<String, StatusCode> {
-    let nodes = state
-        .store
-        .list_nodes()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let connected: std::collections::HashSet<String> =
-        state.nodes.connected_host_ids().await.into_iter().collect();
-    let schedulable_nodes: Vec<SchedulerNode> = nodes
-        .into_iter()
-        .map(|n| {
-            let host_id = n.host_id.clone();
-            SchedulerNode {
-                connected: connected.contains(&host_id),
-                host_id,
-                kvm: n.kvm,
-                vcpu_free: n.vcpu_free,
-                mem_mb_free: n.mem_mb_free,
-                schedulable: n.schedulable,
-            }
-        })
-        .collect();
-
-    match place_instance(body, &schedulable_nodes) {
-        Ok(decision) => Ok(decision.node_id),
-        Err(PlacementError::PreferredNodeUnavailable(_)) => Err(StatusCode::CONFLICT),
-        Err(PlacementError::NoEligibleNode)
-            if body.provider.provider_type == "process-local" && state.allow_process_local =>
-        {
-            Ok("process-local".into())
-        }
-        Err(PlacementError::NoEligibleNode) => Err(StatusCode::SERVICE_UNAVAILABLE),
-    }
 }
