@@ -60,7 +60,8 @@ authors = ["David Bowman"]
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"
-axum = { version = "0.8", features = ["json", "macros"] }
+axum = { version = "0.8", features = ["json", "macros", "ws"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
 async-stream = "0.3"
 futures-util = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
@@ -156,14 +157,20 @@ carton-synvoid = { workspace = true }
 carton-events = { workspace = true }
 carton-core = { workspace = true }
 carton-wire = { workspace = true }
+carton-node-protocol = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true }
 sqlx = { workspace = true }
+tokio-tungstenite = { workspace = true }
 
 [[test]]
 name = "controller_api_roundtrip"
 path = "tests/controller_api_roundtrip.rs"
+
+[[test]]
+name = "node_ws_roundtrip"
+path = "tests/node_ws_roundtrip.rs"
 
 [[test]]
 name = "controller_postgres_roundtrip"

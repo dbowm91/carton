@@ -1,3 +1,4 @@
 mod agent;
+mod ws_client;
 
-pub use agent::{NodeAgent, NodeAgentHandle};
+pub use agent::{kvm_available, NodeAgent, NodeAgentHandle, NodeCommandHandler};

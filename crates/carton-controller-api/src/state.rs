@@ -5,6 +5,8 @@ use carton_object_store::ObjectStorage;
 use carton_provider::ProviderRegistry;
 use carton_store::SharedStore;
 
+use crate::node::NodeHub;
+
 pub type SharedObjectStorage = Arc<dyn ObjectStorage>;
 
 #[derive(Clone)]
@@ -12,6 +14,7 @@ pub struct ControllerState {
     pub store: SharedStore,
     pub object_store: SharedObjectStorage,
     pub providers: Arc<ProviderRegistry>,
+    pub nodes: Arc<NodeHub>,
     pub api_key: String,
     pub binder_api_key: String,
     pub allow_process_local: bool,
@@ -35,6 +38,7 @@ impl ControllerState {
             store,
             object_store,
             providers,
+            nodes: Arc::new(NodeHub::new()),
             api_key,
             binder_api_key,
             allow_process_local,

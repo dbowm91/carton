@@ -1,12 +1,17 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use carton_config::NodeConfig;
-use carton_node_protocol::{NodeHeartbeat, StartInstanceCommand, StartInstanceResult};
+use carton_node_protocol::{NodeHeartbeat, NodeMessage, StartInstanceCommand, StartInstanceResult};
 use carton_provider::CreateContext;
 use carton_provider::ProviderRegistry;
 use carton_wire::ProviderRef;
 use tokio::task::JoinHandle;
+
+#[async_trait::async_trait]
+pub trait NodeCommandHandler: Send + Sync {
+    fn heartbeat_snapshot(&self, cfg: &NodeConfig) -> NodeHeartbeat;
+    async fn handle_controller_message(&self, msg: NodeMessage);
+}
 
 #[derive(Clone)]
 pub struct NodeAgent {
@@ -23,26 +28,17 @@ impl NodeAgent {
         Self { cfg, providers }
     }
 
-    pub fn spawn_heartbeat(self) -> NodeAgentHandle {
+    pub fn spawn_connect_loop(
+        self,
+        token: String,
+        handler: Arc<dyn NodeCommandHandler>,
+    ) -> NodeAgentHandle {
+        let cfg = self.cfg.clone();
+        let providers = self.providers.clone();
         let handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                interval.tick().await;
-                let hb = self.heartbeat_snapshot();
-                tracing::debug!(?hb, "node heartbeat");
-            }
+            crate::ws_client::run_connect_loop(cfg, token, providers, handler).await;
         });
         NodeAgentHandle { heartbeat: handle }
-    }
-
-    pub fn heartbeat_snapshot(&self) -> NodeHeartbeat {
-        NodeHeartbeat {
-            host_id: self.cfg.host_id.clone(),
-            kvm: kvm_available(),
-            vcpu_free: 8,
-            mem_mb_free: 16_384,
-            instances_running: 0,
-        }
     }
 
     pub async fn start_instance(
@@ -71,7 +67,26 @@ impl NodeAgent {
     }
 }
 
-fn kvm_available() -> bool {
+#[async_trait::async_trait]
+impl NodeCommandHandler for NodeAgent {
+    fn heartbeat_snapshot(&self, _cfg: &NodeConfig) -> NodeHeartbeat {
+        NodeHeartbeat {
+            kvm: kvm_available(),
+            vcpu_free: 8,
+            mem_mb_free: 16_384,
+            instances_running: 0,
+        }
+    }
+
+    async fn handle_controller_message(&self, msg: NodeMessage) {
+        if let NodeMessage::StartInstance(cmd) = msg {
+            tracing::info!(instance_id = %cmd.instance_id, "start instance command (stub)");
+            let _ = self.start_instance(cmd).await;
+        }
+    }
+}
+
+pub fn kvm_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::fs::OpenOptions;

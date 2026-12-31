@@ -25,6 +25,8 @@ use tower_http::trace::TraceLayer;
 
 use crate::auth::verify_api_key;
 use crate::events::{events_sse, require_binder_auth};
+use crate::node::node_connect_ws;
+use crate::node_token::token_fingerprint;
 use crate::state::ControllerState;
 
 pub fn build_router(state: ControllerState) -> Router {
@@ -47,24 +49,86 @@ pub fn build_router(state: ControllerState) -> Router {
         .route("/v1/sessions/{id}", delete(delete_session))
         .route("/v1/events", get(events_sse))
         .route("/v1/binder/apply-failed", post(binder_apply_failed))
+        .route("/v1/node/connect", get(node_connect_ws))
+        .route("/v1/nodes", get(list_nodes))
         .route("/health", get(|| async { "ok" }))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
 }
 
 async fn require_auth(
     State(state): State<ControllerState>,
     headers: &HeaderMap,
 ) -> Result<(), StatusCode> {
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    if verify_api_key(provided, &state.api_key) {
+    if verify_api_key(bearer_token(headers), &state.api_key) {
         Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+async fn require_operator_or_node_token(
+    state: &ControllerState,
+    headers: &HeaderMap,
+) -> Result<(), StatusCode> {
+    if verify_api_key(bearer_token(headers), &state.api_key) {
+        return Ok(());
+    }
+    let Some(token) = bearer_token(headers) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if node_token_enrolled(state, token).await {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn node_token_enrolled(state: &ControllerState, token: &str) -> bool {
+    let fp = token_fingerprint(token);
+    let Ok(nodes) = state.store.list_nodes().await else {
+        return false;
+    };
+    nodes
+        .iter()
+        .any(|n| n.token_hash.as_deref() == Some(fp.as_str()))
+}
+
+async fn list_nodes(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<carton_wire::NodeStatusResponse>>, StatusCode> {
+    require_auth(State(state.clone()), &headers).await?;
+    let nodes = state
+        .store
+        .list_nodes()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let connected = state.nodes.connected_host_ids().await;
+    let out: Vec<carton_wire::NodeStatusResponse> = nodes
+        .into_iter()
+        .map(|n| {
+            let host_id = n.host_id.clone();
+            carton_wire::NodeStatusResponse {
+                host_id,
+                kvm: n.kvm,
+                vcpu_free: n.vcpu_free,
+                mem_mb_free: n.mem_mb_free,
+                instances_running: n.instances_running,
+                schedulable: n.schedulable,
+                connected: connected.contains(&n.host_id),
+                last_seen: n.last_seen,
+            }
+        })
+        .collect();
+    Ok(Json(out))
 }
 
 async fn create_artifact(
@@ -101,7 +165,7 @@ async fn get_artifact_blob(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, StatusCode> {
-    require_auth(State(state.clone()), &headers).await?;
+    require_operator_or_node_token(&state, &headers).await?;
     let id = ArtifactId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
     let rec = state
         .store
