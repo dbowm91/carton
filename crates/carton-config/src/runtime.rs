@@ -31,7 +31,7 @@ pub struct RuntimeSection {
     pub jailer_bin: PathBuf,
     #[serde(default = "default_jailer_chroot")]
     pub jailer_chroot_base: PathBuf,
-    #[serde(default)]
+    #[serde(default = "default_jailer_uid")]
     pub jailer_uid: u32,
     #[serde(default = "default_jailer_gid")]
     pub jailer_gid: u32,
@@ -51,7 +51,7 @@ impl Default for RuntimeSection {
             firecracker_bin: default_firecracker_bin(),
             jailer_bin: default_jailer_bin(),
             jailer_chroot_base: default_jailer_chroot(),
-            jailer_uid: 0,
+            jailer_uid: default_jailer_uid(),
             jailer_gid: default_jailer_gid(),
         }
     }
@@ -65,6 +65,11 @@ impl RuntimeSection {
             ));
         }
         validate_ipv4_cidr(&self.overlay_cidr).map_err(ConfigError::Validation)?;
+        if self.use_jailer && self.jailer_uid == 0 {
+            return Err(ConfigError::Validation(
+                "runtime.jailer_uid must be non-zero when use_jailer is true (dedicated unprivileged user)".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -119,6 +124,9 @@ fn default_jailer_bin() -> PathBuf {
 }
 fn default_jailer_chroot() -> PathBuf {
     PathBuf::from("/srv/jailer")
+}
+fn default_jailer_uid() -> u32 {
+    1000
 }
 fn default_jailer_gid() -> u32 {
     1000

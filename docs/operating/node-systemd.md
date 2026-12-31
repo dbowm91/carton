@@ -30,7 +30,11 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 ```
 
-Jailer is selected via `node.toml` (`provider.use_jailer = true`). Firecracker API sockets live under the jailer chroot (`jailer_chroot_base`); the provider connects on the host at `/srv/jailer/firecracker/<id>/root/run/firecracker.socket`.
+Jailer is selected via `node.toml` (`provider.use_jailer = true`). Set `provider.jailer_uid` and `provider.jailer_gid` to a dedicated unprivileged account (defaults `1000` / `1000`; create a `carton` system user on the host with matching ids). The node agent itself still runs as root (or a privileged user) so it can configure taps, NAT, and jailer chroots; only the Firecracker process inside the jail drops privileges.
+
+Firecracker API sockets live under the jailer chroot (`jailer_chroot_base`); the provider connects on the host at `/srv/jailer/firecracker/<id>/root/run/firecracker.socket`.
+
+When a guest exits unexpectedly, `local-firecracker` `Provider::status` detects the exited jailer/Firecracker child, reaps host resources (tap, lease, jail tree), and reports failure instead of leaving the job stuck as ready.
 
 ## `carton-bridge.service` (example)
 
