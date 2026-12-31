@@ -4,31 +4,43 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use carton_config::RuntimeSection;
-use carton_controller_api::{build_router, ControllerState};
+use carton_controller_api::{build_router, ControllerState, SharedObjectStorage};
+use carton_object_store::FileObjectStorage;
 use carton_provider::ProviderRegistry;
 use carton_provider_process::ProcessLocalProvider;
 use carton_store::{InMemoryStore, SharedStore};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
+use tempfile::TempDir;
 use tower::ServiceExt;
 
-fn test_state() -> ControllerState {
+fn test_object_store() -> (TempDir, SharedObjectStorage) {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Arc::new(FileObjectStorage::open(dir.path()).expect("object store"));
+    (dir, store)
+}
+
+fn test_state() -> (TempDir, ControllerState) {
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(ProcessLocalProvider));
-    ControllerState::new(
+    let (dir, object_store) = test_object_store();
+    let state = ControllerState::new(
         Arc::new(InMemoryStore::default()) as SharedStore,
+        object_store,
         Arc::new(registry),
         "test-key".into(),
         "binder-key".into(),
         true,
         true,
         RuntimeSection::default(),
-    )
+    );
+    (dir, state)
 }
 
 #[tokio::test]
 async fn create_instance_with_process_local_provider() {
-    let app = build_router(test_state());
+    let (_dir, state) = test_state();
+    let app = build_router(state);
     let body = serde_json::json!({
         "name": "demo",
         "tenant": "agent-1",
@@ -55,7 +67,8 @@ async fn create_instance_with_process_local_provider() {
 
 #[tokio::test]
 async fn auth_required() {
-    let app = build_router(test_state());
+    let (_dir, state) = test_state();
+    let app = build_router(state);
     let req = Request::builder()
         .method("GET")
         .uri("/v1/artifacts/art_missing")
@@ -67,7 +80,8 @@ async fn auth_required() {
 
 #[tokio::test]
 async fn sse_emits_instance_ready_on_process_local_create() {
-    let app = build_router(test_state());
+    let (_dir, state) = test_state();
+    let app = build_router(state);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<String>();
 
     let app_events = app.clone();
@@ -123,7 +137,8 @@ async fn sse_emits_instance_ready_on_process_local_create() {
 
 #[tokio::test]
 async fn tenant_cannot_patch_live() {
-    let app = build_router(test_state());
+    let (_dir, state) = test_state();
+    let app = build_router(state);
     let create_body = serde_json::json!({
         "name": "live-gate",
         "tenant": "agent-1",
@@ -175,21 +190,25 @@ async fn config_example_parses() {
     tokio::time::sleep(Duration::from_millis(1)).await;
 }
 
-fn state_without_process_local() -> ControllerState {
-    ControllerState::new(
+fn state_without_process_local() -> (TempDir, ControllerState) {
+    let (dir, object_store) = test_object_store();
+    let state = ControllerState::new(
         Arc::new(InMemoryStore::default()) as SharedStore,
+        object_store,
         Arc::new(ProviderRegistry::new()),
         "test-key".into(),
         "binder-key".into(),
         false,
         true,
         RuntimeSection::default(),
-    )
+    );
+    (dir, state)
 }
 
 #[tokio::test]
 async fn stop_then_delete_emits_instance_deleted_sse() {
-    let app = build_router(test_state());
+    let (_dir, state) = test_state();
+    let app = build_router(state);
     let (deleted_tx, deleted_rx) = tokio::sync::oneshot::channel::<String>();
 
     let app_events = app.clone();
@@ -263,7 +282,8 @@ async fn stop_then_delete_emits_instance_deleted_sse() {
 
 #[tokio::test]
 async fn sse_reconnect_honors_last_event_id_without_gap() {
-    let app = build_router(test_state());
+    let (_dir, state) = test_state();
+    let app = build_router(state);
     let (first_id_tx, first_id_rx) = tokio::sync::oneshot::channel::<String>();
 
     let app_capture = app.clone();
@@ -367,7 +387,8 @@ async fn sse_reconnect_honors_last_event_id_without_gap() {
 
 #[tokio::test]
 async fn create_fails_closed_when_process_local_disallowed() {
-    let app = build_router(state_without_process_local());
+    let (_dir, state) = state_without_process_local();
+    let app = build_router(state);
     let body = serde_json::json!({
         "name": "fail-demo",
         "tenant": "agent-1",

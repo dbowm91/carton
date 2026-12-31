@@ -2,6 +2,8 @@
 listen = "127.0.0.1:7443"
 api_key_env = "CARTON_CONTROLLER_KEY"
 binder_api_key_env = "CARTON_BINDER_KEY"
+# Dev labs only — `dev-key` fallback when env keys are unset.
+allow_dev_api_key_fallback = true
 
 [store]
 backend = "postgres"
@@ -20,6 +22,9 @@ overlay_cidr = "10.42.0.0/16"
 
 [runtime]
 artifact_cache_dir = "/var/lib/carton/artifacts"
+object_store_dir = "/var/lib/carton/object-store"
+artifact_import_dir = "/var/lib/carton/import"
+object_store_max_ingest_bytes = 5368709120
 state_dir = "/var/lib/carton/runtime"
 bridge_name = "carton0"
 overlay_cidr = "10.42.0.0/16"

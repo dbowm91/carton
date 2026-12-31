@@ -1,0 +1,17 @@
+[package]
+name = "carton-object-store"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Content-addressed object storage trait for Carton artifacts"
+
+[dependencies]
+async-trait = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

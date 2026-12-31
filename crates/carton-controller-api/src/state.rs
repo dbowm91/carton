@@ -1,12 +1,16 @@
 use std::sync::Arc;
 
 use carton_config::RuntimeSection;
+use carton_object_store::ObjectStorage;
 use carton_provider::ProviderRegistry;
 use carton_store::SharedStore;
+
+pub type SharedObjectStorage = Arc<dyn ObjectStorage>;
 
 #[derive(Clone)]
 pub struct ControllerState {
     pub store: SharedStore,
+    pub object_store: SharedObjectStorage,
     pub providers: Arc<ProviderRegistry>,
     pub api_key: String,
     pub binder_api_key: String,
@@ -16,8 +20,10 @@ pub struct ControllerState {
 }
 
 impl ControllerState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: SharedStore,
+        object_store: SharedObjectStorage,
         providers: Arc<ProviderRegistry>,
         api_key: String,
         binder_api_key: String,
@@ -27,6 +33,7 @@ impl ControllerState {
     ) -> Self {
         Self {
             store,
+            object_store,
             providers,
             api_key,
             binder_api_key,
