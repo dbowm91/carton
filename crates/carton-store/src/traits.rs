@@ -6,6 +6,9 @@ use carton_wire::{ArtifactResponse, InstanceResponse, RunResponse, SessionRespon
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
 
+/// Label set when an instance is logically deleted (outbox emits `InstanceDeleted` once).
+pub const INSTANCE_DELETED_LABEL: &str = "carton.deleted";
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("not found")]
@@ -113,6 +116,13 @@ pub trait Store: Send + Sync {
         id: &InstanceId,
         event: Option<CartonEvent>,
     ) -> Result<Option<InstanceRecord>, StoreError>;
+
+    /// Logical delete: ensures stopped, sets `carton.deleted` label, emits `InstanceDeleted` once.
+    async fn delete_instance_row(
+        &self,
+        id: &InstanceId,
+        event: CartonEvent,
+    ) -> Result<(), StoreError>;
     async fn list_instances(&self) -> Result<Vec<InstanceRecord>, StoreError>;
     async fn count_instances_for_tenant(&self, tenant: &str) -> Result<u32, StoreError>;
 

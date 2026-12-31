@@ -174,3 +174,183 @@ async fn config_example_parses() {
     carton_config::load_controller_toml(&bytes).expect("example config valid");
     tokio::time::sleep(Duration::from_millis(1)).await;
 }
+
+fn state_without_process_local() -> ControllerState {
+    ControllerState::new(
+        Arc::new(InMemoryStore::default()) as SharedStore,
+        Arc::new(ProviderRegistry::new()),
+        "test-key".into(),
+        "binder-key".into(),
+        false,
+        true,
+        RuntimeSection::default(),
+    )
+}
+
+#[tokio::test]
+async fn stop_then_delete_emits_instance_deleted_sse() {
+    let app = build_router(test_state());
+    let (deleted_tx, deleted_rx) = tokio::sync::oneshot::channel::<String>();
+
+    let app_events = app.clone();
+    let events_task = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/events")
+            .header("authorization", "Bearer test-key")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app_events.oneshot(req).await.unwrap();
+        let mut stream = resp.into_body().into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("event: instance.deleted") {
+                let _ = deleted_tx.send(text.to_string());
+                return;
+            }
+        }
+        panic!("SSE ended without instance.deleted");
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let create_body = serde_json::json!({
+        "name": "del-demo",
+        "tenant": "agent-1",
+        "artifact_id": "art_x",
+        "provider": { "type": "process-local" },
+        "labels": { "synvoid.site_id": "del-site" }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/instances")
+        .header("authorization", "Bearer test-key")
+        .header("content-type", "application/json")
+        .body(Body::from(create_body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let id = json["id"].as_str().unwrap();
+
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/instances/{id}/stop"))
+        .header("authorization", "Bearer test-key")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/instances/{id}"))
+        .header("authorization", "Bearer test-key")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let chunk = tokio::time::timeout(Duration::from_secs(2), deleted_rx)
+        .await
+        .expect("timeout waiting for instance.deleted")
+        .expect("sse task dropped sender");
+    assert!(chunk.contains("del-site"));
+    events_task.abort();
+}
+
+#[tokio::test]
+async fn sse_reconnect_honors_last_event_id_without_gap() {
+    let app = build_router(test_state());
+
+    let body = serde_json::json!({
+        "name": "ev1",
+        "tenant": "agent-1",
+        "artifact_id": "art_x",
+        "provider": { "type": "process-local" },
+        "labels": { "synvoid.site_id": "sse-a" }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/instances")
+        .header("authorization", "Bearer test-key")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/events")
+        .header("authorization", "Bearer test-key")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let mut stream = resp.into_body().into_data_stream();
+    let mut first_id = None;
+    while first_id.is_none() {
+        let chunk = stream.next().await.expect("stream").expect("chunk");
+        let text = String::from_utf8_lossy(&chunk);
+        for line in text.lines() {
+            if let Some(id) = line.strip_prefix("id: ") {
+                first_id = Some(id.trim().to_string());
+                break;
+            }
+        }
+    }
+    drop(stream);
+
+    let body = serde_json::json!({
+        "name": "ev2",
+        "tenant": "agent-1",
+        "artifact_id": "art_y",
+        "provider": { "type": "process-local" },
+        "labels": { "synvoid.site_id": "sse-b" }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/instances")
+        .header("authorization", "Bearer test-key")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/events")
+        .header("authorization", "Bearer test-key")
+        .header("last-event-id", first_id.clone().unwrap())
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("instance.ready"));
+    assert!(text.contains("sse-b"));
+    assert!(!text.contains("sse-a"));
+}
+
+#[tokio::test]
+async fn create_fails_closed_when_process_local_disallowed() {
+    let app = build_router(state_without_process_local());
+    let body = serde_json::json!({
+        "name": "fail-demo",
+        "tenant": "agent-1",
+        "artifact_id": "art_x",
+        "provider": { "type": "process-local" }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/instances")
+        .header("authorization", "Bearer test-key")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}

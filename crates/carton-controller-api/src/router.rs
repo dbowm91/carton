@@ -176,6 +176,11 @@ async fn create_instance(
         if resp.provider_job_id.is_some() {
             teardown_provider_job(&state, &resp).await;
         }
+        resp.status = InstanceStatus::Failed;
+        let _ = state
+            .store
+            .replace_instance_guarded(InstanceWriteGuard::NotStopped, InstanceRecord(resp), None)
+            .await;
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -247,13 +252,13 @@ async fn delete_instance(
     teardown_provider_job(&state, &rec.0).await;
     state
         .store
-        .stop_instance_row(
+        .delete_instance_row(
             &id,
-            Some(CartonEvent::InstanceDeleted {
+            CartonEvent::InstanceDeleted {
                 instance_id: id.clone(),
                 labels,
                 at: Utc::now(),
-            }),
+            },
         )
         .await
         .map_err(store_err_status)?;

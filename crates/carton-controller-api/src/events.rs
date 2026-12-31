@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -27,19 +28,24 @@ pub async fn events_sse(
 
     let last_event_id = parse_last_event_id(&headers);
     let store = state.store.clone();
+    let mut live = store.subscribe_events();
     let replay = load_replay(store.as_ref(), last_event_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut live = store.subscribe_events();
-    let mut cursor = replay.last_id();
+    let mut cursor = last_event_id.unwrap_or(0);
+    let mut delivered = HashSet::new();
 
     let sse_stream = stream! {
         for stored in replay.events {
+            if stored.id <= cursor || !delivered.insert(stored.id) {
+                continue;
+            }
+            cursor = stored.id;
             yield sse_item(stored);
         }
         loop {
             match live.recv().await {
-                Ok(stored) if stored.id > cursor => {
+                Ok(stored) if stored.id > cursor && delivered.insert(stored.id) => {
                     cursor = stored.id;
                     yield sse_item(stored);
                 }
@@ -50,7 +56,7 @@ pub async fn events_sse(
                         Err(_) => break,
                     };
                     for stored in catch_up.events {
-                        if stored.id > cursor {
+                        if stored.id > cursor && delivered.insert(stored.id) {
                             cursor = stored.id;
                             yield sse_item(stored);
                         }
@@ -70,12 +76,6 @@ pub async fn events_sse(
 
 struct ReplayBatch {
     events: Vec<StoredEvent>,
-}
-
-impl ReplayBatch {
-    fn last_id(&self) -> u64 {
-        self.events.last().map(|e| e.id).unwrap_or(0)
-    }
 }
 
 async fn load_replay(

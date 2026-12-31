@@ -484,7 +484,12 @@ impl Store for PostgresStore {
             .exec_update_instance(&mut *tx, &record, Some(guard))
             .await?;
         if affected == 0 {
-            if self.get_instance(&record.0.id).await.is_err() {
+            let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM instances WHERE id = $1")
+                .bind(record.0.id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            if exists.is_none() {
                 return Err(StoreError::NotFound);
             }
             return Err(StoreError::Conflict(
@@ -637,6 +642,63 @@ impl Store for PostgresStore {
             self.trim_outbox_best_effort().await;
         }
         Ok(Some(record))
+    }
+
+    async fn delete_instance_row(
+        &self,
+        id: &InstanceId,
+        event: CartonEvent,
+    ) -> Result<(), StoreError> {
+        use crate::traits::INSTANCE_DELETED_LABEL;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let row: Option<(JsonValue,)> = sqlx::query_as(
+            r#"
+            SELECT labels FROM instances WHERE id = $1 FOR UPDATE
+            "#,
+        )
+        .bind(id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let Some((labels,)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        if labels.get(INSTANCE_DELETED_LABEL).and_then(|v| v.as_str()) == Some("true") {
+            tx.commit()
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            return Ok(());
+        }
+        let affected = sqlx::query(
+            r#"
+            UPDATE instances
+            SET status = 'stopped', live = false,
+                labels = labels || jsonb_build_object($2::text, 'true')
+            WHERE id = $1
+            "#,
+        )
+        .bind(id.as_str())
+        .bind(INSTANCE_DELETED_LABEL)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?
+        .rows_affected();
+        if affected == 0 {
+            return Err(StoreError::Internal("delete update affected 0 rows".into()));
+        }
+        let stored = self.insert_outbox_event(&mut tx, event).await?;
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        self.last_event_id.store(stored.id, Ordering::SeqCst);
+        self.broadcast_event(&stored);
+        self.trim_outbox_best_effort().await;
+        Ok(())
     }
 
     async fn list_instances(&self) -> Result<Vec<InstanceRecord>, StoreError> {

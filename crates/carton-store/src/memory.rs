@@ -11,7 +11,7 @@ use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 use crate::events::{clamp_event_list_limit, event_age, EventRetention};
 use crate::traits::{
     ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, RunRecord,
-    SessionRecord, Store, StoreError,
+    SessionRecord, Store, StoreError, INSTANCE_DELETED_LABEL,
 };
 use carton_wire::InstanceStatus;
 
@@ -239,6 +239,32 @@ impl Store for InMemoryStore {
             self.append_event_inner(e)?;
         }
         Ok(Some(out))
+    }
+
+    async fn delete_instance_row(
+        &self,
+        id: &InstanceId,
+        event: CartonEvent,
+    ) -> Result<(), StoreError> {
+        let key = id.as_str().to_string();
+        let mut guard_map = self
+            .instances
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let Some(rec) = guard_map.get_mut(&key) else {
+            return Err(StoreError::NotFound);
+        };
+        if rec.0.labels.get(INSTANCE_DELETED_LABEL) == Some(&"true".into()) {
+            return Ok(());
+        }
+        rec.0.status = InstanceStatus::Stopped;
+        rec.0.live = false;
+        rec.0
+            .labels
+            .insert(INSTANCE_DELETED_LABEL.into(), "true".into());
+        drop(guard_map);
+        self.append_event_inner(event)?;
+        Ok(())
     }
 
     async fn update_instance(&self, record: InstanceRecord) -> Result<(), StoreError> {
