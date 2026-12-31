@@ -40,10 +40,10 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
     if runtime.overlay_cidr.is_empty() {
         runtime.overlay_cidr = cfg.scheduler.overlay_cidr.clone();
     }
-    let providers = Arc::new(build_default_registry(
-        cfg.policy.allow_process_local,
-        &runtime,
-    ));
+    let providers = Arc::new(
+        build_default_registry(cfg.policy.allow_process_local, &runtime)
+            .map_err(AppError::Config)?,
+    );
     let state = ControllerState::new(
         store,
         providers,
@@ -63,7 +63,7 @@ async fn launch_node(config_path: Option<&str>) -> AppResult<()> {
         std::fs::read(dir.join("node.toml")).map_err(|e| AppError::Config(e.to_string()))?;
     let cfg = load_node_toml(&bytes)?;
     let runtime = carton_config::RuntimeSection::from_node(&cfg);
-    let providers = Arc::new(build_default_registry(true, &runtime));
+    let providers = Arc::new(build_default_registry(true, &runtime).map_err(AppError::Config)?);
     node::serve(cfg, providers).await
 }
 

@@ -21,16 +21,25 @@ pub struct FirecrackerProvider {
 }
 
 impl FirecrackerProvider {
-    #[must_use]
-    pub fn new(runtime: RuntimeSection) -> Self {
+    pub fn try_new(runtime: RuntimeSection) -> Result<Self, ProviderError> {
+        runtime
+            .validate()
+            .map_err(|e| ProviderError::Validation(e.to_string()))?;
         let leases = runtime.state_dir.join("ip-leases.json");
-        let ip_pool =
-            Arc::new(crate::ipam::IpPool::open(&runtime.overlay_cidr, leases).expect("ip pool"));
-        Self {
+        let ip_pool = Arc::new(
+            crate::ipam::IpPool::open(&runtime.overlay_cidr, leases)
+                .map_err(|e| ProviderError::Internal(e.to_string()))?,
+        );
+        Ok(Self {
             runtime,
             ip_pool,
             vms: Mutex::new(HashMap::new()),
-        }
+        })
+    }
+
+    #[must_use]
+    pub fn new(runtime: RuntimeSection) -> Self {
+        Self::try_new(runtime).expect("valid firecracker runtime config")
     }
 }
 
@@ -131,6 +140,7 @@ impl Provider for FirecrackerProvider {
             .ok_or_else(|| ProviderError::Validation(format!("unknown job {}", provider_ref.0)))?;
         let runtime = self.runtime.clone();
         let ip_pool = Arc::clone(&self.ip_pool);
+        let jail_id = vm.jail_id.clone();
         tokio::task::spawn_blocking(move || {
             teardown_vm(
                 &runtime,
@@ -138,6 +148,7 @@ impl Provider for FirecrackerProvider {
                 &vm.api_socket,
                 &vm.tap,
                 vm.guest_ip,
+                &jail_id,
                 &mut vm.child,
             );
         })
@@ -157,5 +168,35 @@ impl Provider for FirecrackerProvider {
             .get(&provider_ref.0)
             .map(|vm| vm.endpoints.clone())
             .ok_or_else(|| ProviderError::Validation(format!("unknown job {}", provider_ref.0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn try_new_rejects_bad_overlay() {
+        let runtime = RuntimeSection {
+            overlay_cidr: "not-a-cidr".into(),
+            ..Default::default()
+        };
+        assert!(FirecrackerProvider::try_new(runtime).is_err());
+    }
+
+    #[test]
+    fn delete_unknown_job_errors() {
+        let dir = TempDir::new().unwrap();
+        let runtime = RuntimeSection {
+            state_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let provider = FirecrackerProvider::try_new(runtime).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(provider.delete(&ProviderJobId("fc-nope".into())))
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Validation(_)));
     }
 }

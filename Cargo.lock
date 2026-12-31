@@ -275,6 +275,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -424,9 +425,11 @@ dependencies = [
  "carton-config",
  "carton-provider",
  "carton-wire",
+ "hex",
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",

@@ -36,6 +36,7 @@ fn firecracker_boot_smoke() {
         &vm.api_socket,
         &vm.tap,
         vm.guest_ip,
+        &vm.jail_id,
         &mut vm.child,
     );
 }

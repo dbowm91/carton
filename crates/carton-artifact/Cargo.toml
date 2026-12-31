@@ -12,6 +12,7 @@ thiserror = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "rustls-tls", "rustls-tls-native-roots"] }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

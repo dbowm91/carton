@@ -52,6 +52,7 @@ impl RuntimeSection {
                 "runtime.bridge_name required".into(),
             ));
         }
+        validate_ipv4_cidr(&self.overlay_cidr).map_err(ConfigError::Validation)?;
         Ok(())
     }
 
@@ -97,4 +98,19 @@ fn default_jailer_chroot() -> PathBuf {
 }
 fn default_jailer_gid() -> u32 {
     1000
+}
+
+fn validate_ipv4_cidr(cidr: &str) -> Result<(), String> {
+    let (addr, bits) = cidr
+        .split_once('/')
+        .ok_or_else(|| "overlay_cidr must be a.b.c.d/n".to_string())?;
+    let bits: u8 = bits
+        .parse()
+        .map_err(|_| "overlay_cidr mask must be numeric".to_string())?;
+    if bits > 32 {
+        return Err("overlay_cidr mask must be <= 32".into());
+    }
+    addr.parse::<std::net::Ipv4Addr>()
+        .map_err(|_| "overlay_cidr addr must be ipv4".to_string())?;
+    Ok(())
 }

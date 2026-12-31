@@ -12,9 +12,11 @@ pub enum IpamError {
     Exhausted,
     #[error("invalid overlay cidr: {0}")]
     Cidr(String),
+    #[error("corrupt lease file: {0}")]
+    CorruptLease(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct LeaseFile {
     leases: Vec<String>,
 }
@@ -43,6 +45,11 @@ impl IpPool {
         Ok(pool)
     }
 
+    #[must_use]
+    pub fn prefix_bits(&self) -> u8 {
+        self.mask_bits
+    }
+
     fn load(&self) -> Result<(), IpamError> {
         if !self.leases_path.exists() {
             return Ok(());
@@ -51,12 +58,14 @@ impl IpPool {
         if bytes.is_empty() {
             return Ok(());
         }
-        let file: LeaseFile = serde_json::from_slice(&bytes).unwrap_or_default();
+        let file: LeaseFile = serde_json::from_slice(&bytes)
+            .map_err(|e| IpamError::CorruptLease(format!("{}: {e}", self.leases_path.display())))?;
         let mut guard = self.inner.lock().expect("ipam lock");
         for s in file.leases {
-            if let Ok(addr) = s.parse::<Ipv4Addr>() {
-                guard.insert(addr);
-            }
+            let addr: Ipv4Addr = s
+                .parse()
+                .map_err(|_| IpamError::CorruptLease(format!("invalid lease ip: {s}")))?;
+            guard.insert(addr);
         }
         Ok(())
     }
@@ -68,7 +77,11 @@ impl IpPool {
         let leases: Vec<String> = guard.iter().map(|a| a.to_string()).collect();
         let file = LeaseFile { leases };
         let bytes = serde_json::to_vec_pretty(&file).map_err(|e| IpamError::Cidr(e.to_string()))?;
-        std::fs::write(&self.leases_path, bytes)?;
+        let tmp = self
+            .leases_path
+            .with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(tmp, &self.leases_path)?;
         Ok(())
     }
 
@@ -84,10 +97,14 @@ impl IpPool {
         let mut guard = self.inner.lock().expect("ipam lock");
         for offset in 16..max_hosts {
             let candidate = Ipv4Addr::from(base_u32.saturating_add(offset));
-            if guard.insert(candidate) {
-                self.persist(&guard)?;
-                return Ok(candidate);
+            if !guard.insert(candidate) {
+                continue;
             }
+            if let Err(err) = self.persist(&guard) {
+                guard.remove(&candidate);
+                return Err(err);
+            }
+            return Ok(candidate);
         }
         Err(IpamError::Exhausted)
     }
@@ -101,13 +118,16 @@ impl IpPool {
     }
 }
 
-fn parse_cidr(cidr: &str) -> Result<(Ipv4Addr, u8), IpamError> {
+pub fn parse_cidr(cidr: &str) -> Result<(Ipv4Addr, u8), IpamError> {
     let (addr, bits) = cidr
         .split_once('/')
         .ok_or_else(|| IpamError::Cidr("expected a.b.c.d/n".into()))?;
     let bits: u8 = bits
         .parse()
         .map_err(|_| IpamError::Cidr("mask must be numeric".into()))?;
+    if bits > 32 {
+        return Err(IpamError::Cidr("mask must be <= 32".into()));
+    }
     let addr: Ipv4Addr = addr
         .parse()
         .map_err(|_| IpamError::Cidr("invalid ipv4".into()))?;
@@ -138,5 +158,14 @@ mod tests {
         let b = pool2.allocate().unwrap();
         assert_ne!(a, b);
         pool2.release(a).unwrap();
+    }
+
+    #[test]
+    fn corrupt_lease_file_is_error() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("leases.json");
+        std::fs::write(&path, b"{not json").unwrap();
+        let err = IpPool::open("10.42.0.0/16", &path).unwrap_err();
+        assert!(matches!(err, IpamError::CorruptLease(_)));
     }
 }
