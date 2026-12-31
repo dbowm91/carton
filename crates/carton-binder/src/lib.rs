@@ -9,7 +9,10 @@ use std::time::Duration;
 use carton_config::BinderConfig;
 use carton_core::InstanceId;
 use carton_events::CartonEvent;
-use carton_synvoid::{AgentSiteUpsert, SynvoidAgentClient};
+use carton_synvoid::{
+    synvoid_admin_http_client, validate_synvoid_ca_cert_env, AgentSiteUpsert, HttpClientError,
+    SynvoidAgentClient,
+};
 use carton_wire::{Endpoint, EndpointScope};
 use reqwest::Client;
 use tracing::{info, warn};
@@ -49,8 +52,10 @@ pub enum BindError {
 }
 
 impl BinderRuntime {
-    pub fn new(cfg: BinderConfig, agent_token: String) -> Self {
-        Self::new_with_synvoid_http(cfg, agent_token, None)
+    pub fn new(cfg: BinderConfig, agent_token: String) -> Result<Self, HttpClientError> {
+        validate_synvoid_ca_cert_env()?;
+        let http = synvoid_admin_http_client()?;
+        Ok(Self::new_with_synvoid_http(cfg, agent_token, Some(http)))
     }
 
     pub fn new_with_synvoid_http(

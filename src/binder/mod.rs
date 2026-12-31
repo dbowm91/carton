@@ -27,14 +27,18 @@ pub async fn serve(cfg: BinderConfig, agent_token: String) -> AppResult<()> {
     warn_insecure_http("carton.events", &cfg.carton.events_url);
     warn_insecure_http("carton.controller", &cfg.controller_base_url());
 
-    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), agent_token));
+    let runtime = Arc::new(
+        BinderRuntime::new(cfg.clone(), agent_token)
+            .map_err(|e| AppError::Config(e.to_string()))?,
+    );
     let api_key = std::env::var(&cfg.carton.api_key_env)
         .map_err(|_| AppError::Config(format!("missing env {}", cfg.carton.api_key_env)))?;
     let binder_key = std::env::var(&cfg.carton.binder_api_key_env)
         .map_err(|_| AppError::Config(format!("missing env {}", cfg.carton.binder_api_key_env)))?;
 
     let carton =
-        CartonControllerClient::new(cfg.controller_base_url(), api_key.clone(), binder_key);
+        CartonControllerClient::new(cfg.controller_base_url(), api_key.clone(), binder_key)
+            .map_err(|e| AppError::Config(e.to_string()))?;
     let state = Arc::new(Mutex::new(BinderLoopState::new()));
 
     info!(

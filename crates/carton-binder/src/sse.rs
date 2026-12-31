@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use carton_core::InstanceId;
 use carton_events::CartonEvent;
-use carton_synvoid::{default_http_client, SSE_IDLE_TIMEOUT};
+use carton_synvoid::{carton_sse_http_client, SSE_IDLE_TIMEOUT};
 use futures_util::StreamExt;
 use reqwest::Client;
 use tokio::sync::Mutex;
@@ -53,7 +53,7 @@ pub async fn run_sse_once(
             .map_err(|e| e.to_string())?;
     }
 
-    let client: Client = default_http_client();
+    let client: Client = carton_sse_http_client().map_err(|e| e.to_string())?;
     let mut req = client
         .get(&params.events_url)
         .header("Authorization", format!("Bearer {}", params.api_key));
