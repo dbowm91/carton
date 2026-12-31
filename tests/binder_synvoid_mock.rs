@@ -12,7 +12,7 @@ use carton_controller_api::{build_router, ControllerState};
 use carton_core::InstanceId;
 use carton_provider::ProviderRegistry;
 use carton_provider_process::ProcessLocalProvider;
-use carton_store::{EventRetention, InMemoryStore, Store};
+use carton_store::{EventRetention, InMemoryStore, SharedStore};
 use carton_synvoid::http_client_with_request_timeout;
 use carton_wire::InstanceStatus;
 use http_body_util::BodyExt;
@@ -21,7 +21,7 @@ use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn test_state(store: Arc<InMemoryStore>) -> ControllerState {
+fn test_state(store: SharedStore) -> ControllerState {
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(ProcessLocalProvider));
     ControllerState::new(
@@ -35,7 +35,7 @@ fn test_state(store: Arc<InMemoryStore>) -> ControllerState {
     )
 }
 
-async fn start_controller(store: Arc<InMemoryStore>) -> (String, tokio::task::JoinHandle<()>) {
+async fn start_controller(store: SharedStore) -> (String, tokio::task::JoinHandle<()>) {
     let app = build_router(test_state(store));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -55,7 +55,7 @@ fn binder_cfg(synvoid_uri: &str, controller_base: &str) -> BinderConfig {
     cfg
 }
 
-async fn wait_live(store: &InMemoryStore, id: &str) -> bool {
+async fn wait_live(store: &SharedStore, id: &str) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
         let instance_id = InstanceId::parse(id).expect("instance id");
@@ -69,7 +69,7 @@ async fn wait_live(store: &InMemoryStore, id: &str) -> bool {
     false
 }
 
-async fn create_instance_on(store: Arc<InMemoryStore>, site_id: &str) -> String {
+async fn create_instance_on(store: SharedStore, site_id: &str) -> String {
     let app = build_router(test_state(store.clone()));
     let body = json!({
         "name": "x",
@@ -165,7 +165,7 @@ async fn binder_sets_live_via_real_sse_loop() {
         .mount(&synvoid)
         .await;
 
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
 
     let cfg = binder_cfg(&synvoid.uri(), &controller_base);
@@ -231,7 +231,7 @@ async fn binder_fails_closed_when_data_plane_not_applied() {
         .mount(&synvoid)
         .await;
 
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let cfg = binder_cfg(&synvoid.uri(), &controller_base);
     let runtime = Arc::new(
@@ -295,7 +295,7 @@ async fn binder_delete_removes_synvoid_site_and_clears_live() {
         .mount(&synvoid)
         .await;
 
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let cfg = binder_cfg(&synvoid.uri(), &controller_base);
     let runtime =
@@ -309,6 +309,8 @@ async fn binder_delete_removes_synvoid_site_and_clears_live() {
         .insert_instance(carton_store::InstanceRecord(
             carton_wire::InstanceResponse {
                 id: id.clone(),
+                tenant: "agent-1".into(),
+                node_id: None,
                 status: InstanceStatus::Ready,
                 live: true,
                 endpoints: vec![],
@@ -350,7 +352,7 @@ async fn binder_delete_removes_synvoid_site_and_clears_live() {
 
 #[tokio::test]
 async fn sse_reconnect_honors_last_event_id() {
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
 
     let app = build_router(test_state(store.clone()));
@@ -417,7 +419,7 @@ async fn binder_synvoid_upsert_error_reports_apply_failed() {
         .mount(&synvoid)
         .await;
 
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let cfg = binder_cfg(&synvoid.uri(), &controller_base);
     let runtime = Arc::new(
@@ -484,7 +486,7 @@ async fn fleet_rehash_failure_prevents_live() {
         .mount(&synvoid)
         .await;
 
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let mut cfg = binder_cfg(&synvoid.uri(), &controller_base);
     cfg.fleet.multi_worker_rehash = true;
@@ -551,7 +553,7 @@ async fn synvoid_http_timeout_fails_bind_via_sse() {
         .mount(&synvoid)
         .await;
 
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let cfg = binder_cfg(&synvoid.uri(), &controller_base);
     let short_http =
@@ -604,7 +606,7 @@ async fn rollback_deletes_site_after_upstream_check_fails() {
         .mount(&synvoid)
         .await;
 
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let mut cfg = binder_cfg(&synvoid.uri(), &controller_base);
     cfg.behavior.check_upstream_before_live = true;
@@ -661,7 +663,7 @@ async fn rollback_restores_prior_config_after_upstream_check_fails() {
         .mount(&synvoid)
         .await;
 
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let mut cfg = binder_cfg(&synvoid.uri(), &controller_base);
     cfg.behavior.check_upstream_before_live = true;
@@ -704,7 +706,7 @@ async fn rollback_after_live_patch_denied_via_sse() {
         .mount(&synvoid)
         .await;
 
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let cfg = binder_cfg(&synvoid.uri(), &controller_base);
     let runtime = Arc::new(
@@ -760,7 +762,7 @@ async fn multi_pop_partial_success_rolls_back_successful_pop() {
         .mount(&pop_b)
         .await;
 
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let mut cfg = binder_cfg(&pop_a.uri(), &controller_base);
     cfg.synvoid.admin_urls = vec![pop_a.uri(), pop_b.uri()];
@@ -784,7 +786,7 @@ async fn multi_pop_partial_success_rolls_back_successful_pop() {
 
 #[tokio::test]
 async fn binder_sse_events_require_auth() {
-    let store = Arc::new(InMemoryStore::new(EventRetention::default()));
+    let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store).await;
     let client = reqwest::Client::new();
     let resp = client

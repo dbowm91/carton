@@ -4,7 +4,9 @@ api_key_env = "CARTON_CONTROLLER_KEY"
 binder_api_key_env = "CARTON_BINDER_KEY"
 
 [store]
-backend = "sqlite"
+backend = "postgres"
+database_url_env = "CARTON_DATABASE_URL"
+# `path` is reserved for a future embedded backend; unused with postgres.
 path = "/var/lib/carton/controller.db"
 
 [policy]

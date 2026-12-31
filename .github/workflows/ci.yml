@@ -8,6 +8,23 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: carton
+          # Ephemeral service container; no password in repo (GitGuardian-safe).
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres@localhost:5432/carton
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89.0
@@ -17,3 +34,5 @@ jobs:
         run: cargo install cargo-deny --version 0.21.0 --locked
       - name: Verify
         run: cargo xtask verify
+      - name: Postgres integration tests
+        run: cargo test -p carton --test controller_postgres_roundtrip --profile ci

@@ -81,6 +81,7 @@ subtle = "2"
 sha2 = "0.10"
 hex = "0.4"
 http-body-util = "0.1"
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "chrono", "json", "migrate"] }
 
 carton-core = { path = "crates/carton-core", version = "0.1.0" }
 carton-config = { path = "crates/carton-config", version = "0.1.0" }
@@ -152,10 +153,17 @@ carton-events = { workspace = true }
 carton-core = { workspace = true }
 carton-wire = { workspace = true }
 chrono = { workspace = true }
+uuid = { workspace = true }
+url = { workspace = true }
+sqlx = { workspace = true }
 
 [[test]]
 name = "controller_api_roundtrip"
 path = "tests/controller_api_roundtrip.rs"
+
+[[test]]
+name = "controller_postgres_roundtrip"
+path = "tests/controller_postgres_roundtrip.rs"
 
 [[test]]
 name = "binder_synvoid_mock"

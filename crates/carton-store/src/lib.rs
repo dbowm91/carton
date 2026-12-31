@@ -1,7 +1,15 @@
 mod events;
 mod memory;
+mod open;
+mod postgres;
 mod traits;
 
-pub use events::{event_age, EventRetention};
+pub use events::{clamp_event_list_limit, event_age, EventRetention, EVENT_LIST_PAGE_SIZE};
 pub use memory::InMemoryStore;
-pub use traits::{ArtifactRecord, InstanceRecord, RunRecord, SessionRecord, Store, StoreError};
+pub use open::open_store;
+pub use postgres::{open_postgres, PostgresStore, SharedStore};
+pub use traits::INSTANCE_DELETED_LABEL;
+pub use traits::{
+    ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, RunRecord,
+    SessionRecord, Store, StoreError,
+};

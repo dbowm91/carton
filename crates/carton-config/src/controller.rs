@@ -31,10 +31,13 @@ pub struct ServerSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreSection {
-    #[serde(default = "default_sqlite")]
+    #[serde(default = "default_postgres")]
     pub backend: String,
+    /// Legacy sqlite path field (unused when `backend = "postgres"`).
     #[serde(default = "default_store_path")]
     pub path: String,
+    #[serde(default = "default_database_url_env")]
+    pub database_url_env: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,8 +88,9 @@ impl Default for EventsSection {
 impl Default for StoreSection {
     fn default() -> Self {
         Self {
-            backend: default_sqlite(),
+            backend: default_postgres(),
             path: default_store_path(),
+            database_url_env: default_database_url_env(),
         }
     }
 }
@@ -111,13 +115,12 @@ impl Default for SchedulerSection {
 
 impl ControllerConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.store.backend != "sqlite" && self.store.backend != "postgres" {
-            return Err(ConfigError::Validation(format!(
-                "unsupported store backend {}",
-                self.store.backend
-            )));
+        match self.store.backend.as_str() {
+            "postgres" | "memory" => Ok(()),
+            other => Err(ConfigError::Validation(format!(
+                "unsupported store backend {other} (use postgres or memory)"
+            ))),
         }
-        Ok(())
     }
 }
 
@@ -136,11 +139,14 @@ fn default_retention_hours() -> u32 {
 fn default_retention_max() -> usize {
     10_000
 }
-fn default_sqlite() -> String {
-    "sqlite".to_string()
+fn default_postgres() -> String {
+    "postgres".to_string()
 }
 fn default_store_path() -> String {
     "/var/lib/carton/controller.db".to_string()
+}
+fn default_database_url_env() -> String {
+    "CARTON_DATABASE_URL".to_string()
 }
 fn default_true() -> bool {
     true
