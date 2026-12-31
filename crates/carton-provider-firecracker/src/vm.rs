@@ -49,7 +49,8 @@ pub fn spawn_vm(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect::<String>();
-    let tap = format!("tap-{}", &short[short.len().saturating_sub(12)..]);
+    // IFNAMSIZ is 16 bytes including NUL; keep tap names ≤ 15 characters.
+    let tap = format!("tap-{}", &short[short.len().saturating_sub(11)..]);
     net::ensure_tap(&runtime.bridge_name, &tap)?;
 
     let vm_dir = runtime.state_dir.join("vms").join(&short);
