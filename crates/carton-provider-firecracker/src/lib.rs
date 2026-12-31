@@ -1,4 +1,8 @@
+mod fc_api;
+pub mod ipam;
 mod kvm;
-mod provider;
+mod net;
+pub mod provider;
+pub mod vm;
 
 pub use provider::FirecrackerProvider;

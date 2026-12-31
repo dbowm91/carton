@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use carton_config::RuntimeSection;
 use carton_controller_api::{build_router, ControllerState};
 use carton_provider::ProviderRegistry;
 use carton_provider_process::ProcessLocalProvider;
@@ -21,6 +22,7 @@ fn test_state() -> ControllerState {
         "binder-key".into(),
         true,
         true,
+        RuntimeSection::default(),
     )
 }
 

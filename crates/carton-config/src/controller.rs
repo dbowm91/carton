@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::runtime::RuntimeSection;
 use crate::ConfigError;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -14,6 +15,8 @@ pub struct ControllerConfig {
     pub policy: PolicySection,
     #[serde(default)]
     pub scheduler: SchedulerSection,
+    #[serde(default)]
+    pub runtime: RuntimeSection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

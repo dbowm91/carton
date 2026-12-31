@@ -7,7 +7,7 @@ use axum::http::{Request, StatusCode};
 use carton_binder::{
     run_sse_once, BinderLoopState, BinderRuntime, CartonControllerClient, SseSessionParams,
 };
-use carton_config::BinderConfig;
+use carton_config::{BinderConfig, RuntimeSection};
 use carton_controller_api::{build_router, ControllerState};
 use carton_core::InstanceId;
 use carton_provider::ProviderRegistry;
@@ -31,6 +31,7 @@ fn test_state(store: Arc<InMemoryStore>) -> ControllerState {
         "test-binder-key".into(),
         true,
         true,
+        RuntimeSection::default(),
     )
 }
 
@@ -315,6 +316,7 @@ async fn binder_delete_removes_synvoid_site_and_clears_live() {
                 labels: [("synvoid.site_id".into(), "del-site".into())]
                     .into_iter()
                     .collect(),
+                provider_job_id: None,
             },
         ))
         .await

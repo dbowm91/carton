@@ -1,0 +1,100 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ConfigError;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeSection {
+    #[serde(default = "default_artifact_cache")]
+    pub artifact_cache_dir: PathBuf,
+    #[serde(default = "default_state_dir")]
+    pub state_dir: PathBuf,
+    #[serde(default = "default_bridge")]
+    pub bridge_name: String,
+    #[serde(default = "default_overlay")]
+    pub overlay_cidr: String,
+    #[serde(default = "default_true")]
+    pub use_jailer: bool,
+    #[serde(default = "default_firecracker_bin")]
+    pub firecracker_bin: PathBuf,
+    #[serde(default = "default_jailer_bin")]
+    pub jailer_bin: PathBuf,
+    #[serde(default = "default_jailer_chroot")]
+    pub jailer_chroot_base: PathBuf,
+    #[serde(default)]
+    pub jailer_uid: u32,
+    #[serde(default = "default_jailer_gid")]
+    pub jailer_gid: u32,
+}
+
+impl Default for RuntimeSection {
+    fn default() -> Self {
+        Self {
+            artifact_cache_dir: default_artifact_cache(),
+            state_dir: default_state_dir(),
+            bridge_name: default_bridge(),
+            overlay_cidr: default_overlay(),
+            use_jailer: default_true(),
+            firecracker_bin: default_firecracker_bin(),
+            jailer_bin: default_jailer_bin(),
+            jailer_chroot_base: default_jailer_chroot(),
+            jailer_uid: 0,
+            jailer_gid: default_jailer_gid(),
+        }
+    }
+}
+
+impl RuntimeSection {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.bridge_name.is_empty() {
+            return Err(ConfigError::Validation(
+                "runtime.bridge_name required".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn from_node(node: &crate::NodeConfig) -> Self {
+        Self {
+            artifact_cache_dir: PathBuf::from(&node.network.artifact_cache_dir),
+            state_dir: default_state_dir(),
+            bridge_name: node.network.bridge_name.clone(),
+            overlay_cidr: node.network.overlay_cidr.clone(),
+            use_jailer: node.provider.use_jailer && !node.provider.plain_firecracker,
+            firecracker_bin: PathBuf::from(&node.provider.firecracker_bin),
+            jailer_bin: PathBuf::from(&node.provider.jailer_bin),
+            jailer_chroot_base: PathBuf::from(&node.provider.jailer_chroot_base),
+            jailer_uid: node.provider.jailer_uid,
+            jailer_gid: node.provider.jailer_gid,
+        }
+    }
+}
+
+fn default_artifact_cache() -> PathBuf {
+    PathBuf::from("/var/lib/carton/artifacts")
+}
+fn default_state_dir() -> PathBuf {
+    PathBuf::from("/var/lib/carton/runtime")
+}
+fn default_bridge() -> String {
+    "carton0".to_string()
+}
+fn default_overlay() -> String {
+    "10.42.0.0/16".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_firecracker_bin() -> PathBuf {
+    PathBuf::from("/usr/bin/firecracker")
+}
+fn default_jailer_bin() -> PathBuf {
+    PathBuf::from("/usr/bin/jailer")
+}
+fn default_jailer_chroot() -> PathBuf {
+    PathBuf::from("/srv/jailer")
+}
+fn default_jailer_gid() -> u32 {
+    1000
+}
