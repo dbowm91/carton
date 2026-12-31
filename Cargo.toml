@@ -175,6 +175,14 @@ name = "node_ws_roundtrip"
 path = "tests/node_ws_roundtrip.rs"
 
 [[test]]
+name = "scheduler_placement_roundtrip"
+path = "tests/scheduler_placement_roundtrip.rs"
+
+[[test]]
+name = "placement_capacity_release"
+path = "tests/placement_capacity_release.rs"
+
+[[test]]
 name = "controller_postgres_roundtrip"
 path = "tests/controller_postgres_roundtrip.rs"
 

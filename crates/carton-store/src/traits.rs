@@ -2,7 +2,9 @@ use async_trait::async_trait;
 
 use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 use carton_events::{CartonEvent, StoredEvent};
-use carton_wire::{ArtifactResponse, InstanceResponse, RunResponse, SessionResponse};
+use carton_wire::{
+    ArtifactResponse, CreateInstanceRequest, InstanceResponse, RunResponse, SessionResponse,
+};
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
 
@@ -23,7 +25,42 @@ pub enum StoreError {
 pub struct ArtifactRecord(pub ArtifactResponse);
 
 #[derive(Debug, Clone)]
-pub struct InstanceRecord(pub InstanceResponse);
+pub struct InstanceRecord {
+    pub response: InstanceResponse,
+    /// vCPU reserved on `response.node_id` at placement (not exposed in API).
+    pub reserved_vcpu: u32,
+    pub reserved_mem_mb: u32,
+}
+
+impl InstanceRecord {
+    pub fn new(response: InstanceResponse) -> Self {
+        Self {
+            response,
+            reserved_vcpu: 0,
+            reserved_mem_mb: 0,
+        }
+    }
+}
+
+impl From<InstanceResponse> for InstanceRecord {
+    fn from(response: InstanceResponse) -> Self {
+        Self::new(response)
+    }
+}
+
+impl std::ops::Deref for InstanceRecord {
+    type Target = InstanceResponse;
+
+    fn deref(&self) -> &Self::Target {
+        &self.response
+    }
+}
+
+impl std::ops::DerefMut for InstanceRecord {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.response
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RunRecord(pub RunResponse);
@@ -37,6 +74,9 @@ pub struct NodeRecord {
     pub kvm: bool,
     pub vcpu_free: u32,
     pub mem_mb_free: u32,
+    /// Capacity reserved for pending/running placements (not yet reflected in heartbeats).
+    pub vcpu_reserved: u32,
+    pub mem_mb_reserved: u32,
     pub instances_running: u32,
     pub schedulable: bool,
     pub last_seen: DateTime<Utc>,
@@ -51,6 +91,8 @@ impl std::fmt::Debug for NodeRecord {
             .field("kvm", &self.kvm)
             .field("vcpu_free", &self.vcpu_free)
             .field("mem_mb_free", &self.mem_mb_free)
+            .field("vcpu_reserved", &self.vcpu_reserved)
+            .field("mem_mb_reserved", &self.mem_mb_reserved)
             .field("instances_running", &self.instances_running)
             .field("schedulable", &self.schedulable)
             .field("last_seen", &self.last_seen)
@@ -125,6 +167,19 @@ pub trait Store: Send + Sync {
     ) -> Result<(), StoreError>;
     async fn list_instances(&self) -> Result<Vec<InstanceRecord>, StoreError>;
     async fn count_instances_for_tenant(&self, tenant: &str) -> Result<u32, StoreError>;
+
+    /// Tenant limit, scheduler pick, capacity reservation, and instance insert in one step.
+    async fn place_and_insert_instance(
+        &self,
+        max_instances_per_tenant: u32,
+        connected_host_ids: &[String],
+        allow_process_local_fallback: bool,
+        body: &CreateInstanceRequest,
+        instance: InstanceRecord,
+    ) -> Result<String, StoreError>;
+
+    /// Undo placement reservation for an instance row (idempotent when unplaced).
+    async fn release_instance_placement(&self, instance_id: &InstanceId) -> Result<(), StoreError>;
 
     async fn insert_run(&self, record: RunRecord) -> Result<(), StoreError>;
     async fn get_run(&self, id: &RunId) -> Result<RunRecord, StoreError>;

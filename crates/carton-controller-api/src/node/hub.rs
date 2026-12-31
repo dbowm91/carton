@@ -6,9 +6,15 @@ use std::time::{Duration, Instant};
 use carton_node_protocol::{encode_message, NodeMessage};
 use tokio::sync::{mpsc, RwLock};
 
+#[derive(Debug)]
+pub enum HubOutbound {
+    Text(String),
+    Close,
+}
+
 struct ActiveSession {
     session_id: u64,
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<HubOutbound>,
     last_activity: Instant,
 }
 
@@ -56,7 +62,7 @@ impl NodeHub {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     }
 
-    pub async fn register(&self, host_id: String, tx: mpsc::Sender<String>) -> u64 {
+    pub async fn register(&self, host_id: String, tx: mpsc::Sender<HubOutbound>) -> u64 {
         let session_id = self.next_session_id.fetch_add(1, Ordering::AcqRel);
         let session = ActiveSession {
             session_id,
@@ -90,6 +96,16 @@ impl NodeHub {
         }
     }
 
+    pub async fn disconnect_host(&self, host_id: &str) {
+        let tx = {
+            let mut guard = self.inner.write().await;
+            guard.remove(host_id).map(|s| s.tx)
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(HubOutbound::Close).await;
+        }
+    }
+
     pub async fn is_connected(&self, host_id: &str) -> bool {
         self.inner.read().await.contains_key(host_id)
     }
@@ -100,15 +116,30 @@ impl NodeHub {
 
     pub async fn sweep_stale(&self, max_idle: Duration) -> Vec<(String, u64)> {
         let now = Instant::now();
-        let stale: Vec<(String, u64)> = self
-            .inner
+        self.inner
             .read()
             .await
             .iter()
             .filter(|(_, s)| now.duration_since(s.last_activity) > max_idle)
             .map(|(h, s)| (h.clone(), s.session_id))
-            .collect();
-        stale
+            .collect()
+    }
+
+    pub async fn disconnect_if_session(&self, host_id: &str, session_id: u64) {
+        let tx = {
+            let mut guard = self.inner.write().await;
+            if guard
+                .get(host_id)
+                .is_some_and(|s| s.session_id == session_id)
+            {
+                guard.remove(host_id).map(|s| s.tx)
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(HubOutbound::Close).await;
+        }
     }
 
     pub async fn send(&self, host_id: &str, msg: &NodeMessage) -> Result<(), String> {
@@ -120,6 +151,8 @@ impl NodeHub {
             .map(|s| s.tx.clone())
             .ok_or_else(|| format!("node {host_id} not connected"))?;
         let json = encode_message(msg).map_err(|e| e.to_string())?;
-        tx.send(json).await.map_err(|e| e.to_string())
+        tx.send(HubOutbound::Text(json))
+            .await
+            .map_err(|e| e.to_string())
     }
 }

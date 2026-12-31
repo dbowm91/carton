@@ -19,6 +19,7 @@ pub struct ControllerState {
     pub binder_api_key: String,
     pub allow_process_local: bool,
     pub untrusted_requires_microvm: bool,
+    pub max_instances_per_tenant: u32,
     pub runtime: RuntimeSection,
     pub node_ws: NodeWsSection,
 }
@@ -33,6 +34,7 @@ impl ControllerState {
         binder_api_key: String,
         allow_process_local: bool,
         untrusted_requires_microvm: bool,
+        max_instances_per_tenant: u32,
         runtime: RuntimeSection,
         node_ws: NodeWsSection,
     ) -> Self {
@@ -45,6 +47,7 @@ impl ControllerState {
             binder_api_key,
             allow_process_local,
             untrusted_requires_microvm,
+            max_instances_per_tenant,
             runtime,
             node_ws,
         }

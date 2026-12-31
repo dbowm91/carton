@@ -12,6 +12,7 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 
+use crate::node::hub::HubOutbound;
 use crate::node_token::verify_node_token;
 use crate::state::ControllerState;
 
@@ -33,14 +34,22 @@ pub async fn node_connect_ws(
 async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
     let mut pending_guard = Some(PendingRelease(&state.nodes));
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::channel::<String>(32);
+    let (tx, mut rx) = mpsc::channel::<HubOutbound>(32);
 
     let mut session: Option<(String, u64)> = None;
 
     let forward = tokio::spawn(async move {
-        while let Some(text) = rx.recv().await {
-            if sink.send(Message::Text(text.into())).await.is_err() {
-                break;
+        while let Some(out) = rx.recv().await {
+            match out {
+                HubOutbound::Text(text) => {
+                    if sink.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                HubOutbound::Close => {
+                    let _ = sink.send(Message::Close(None)).await;
+                    break;
+                }
             }
         }
     });
@@ -184,14 +193,16 @@ impl Drop for PendingRelease<'_> {
     }
 }
 
-async fn send_json(tx: &mpsc::Sender<String>, msg: &NodeMessage) -> Result<(), String> {
+async fn send_json(tx: &mpsc::Sender<HubOutbound>, msg: &NodeMessage) -> Result<(), String> {
     let json = encode_message(msg).map_err(|e| e.to_string())?;
-    tx.send(json).await.map_err(|e| e.to_string())
+    tx.send(HubOutbound::Text(json))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn handle_register(
     state: &ControllerState,
-    tx: &mpsc::Sender<String>,
+    tx: &mpsc::Sender<HubOutbound>,
     reg: RegisterNode,
 ) -> Result<(String, u64), NodeMessage> {
     if reg.host_id.is_empty() || reg.token.is_empty() {
@@ -235,6 +246,8 @@ async fn handle_register(
         kvm: reg.kvm,
         vcpu_free: reg.vcpu_free,
         mem_mb_free: reg.mem_mb_free,
+        vcpu_reserved: existing.vcpu_reserved,
+        mem_mb_reserved: existing.mem_mb_reserved,
         instances_running: reg.instances_running,
         schedulable: true,
         last_seen: Utc::now(),
@@ -311,11 +324,11 @@ pub(crate) async fn run_node_watchdog(state: ControllerState) {
         let max_idle = Duration::from_secs(state.node_ws.node_heartbeat_timeout_secs);
         let stale = state.nodes.sweep_stale(max_idle).await;
         for (host_id, session_id) in stale {
-            if state
+            state
                 .nodes
-                .unregister_if_current(&host_id, session_id)
-                .await
-            {
+                .disconnect_if_session(&host_id, session_id)
+                .await;
+            if !state.nodes.is_connected(&host_id).await {
                 let _ = mark_offline(&state, &host_id).await;
             }
         }

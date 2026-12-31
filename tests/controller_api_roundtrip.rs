@@ -32,6 +32,7 @@ fn test_state() -> (TempDir, ControllerState) {
         "binder-key".into(),
         true,
         true,
+        20,
         RuntimeSection::default(),
         NodeWsSection::default(),
     );
@@ -201,6 +202,7 @@ fn state_without_process_local() -> (TempDir, ControllerState) {
         "binder-key".into(),
         false,
         true,
+        20,
         RuntimeSection::default(),
         NodeWsSection::default(),
     );

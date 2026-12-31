@@ -9,7 +9,6 @@ use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 use carton_events::CartonEvent;
 use carton_object_store::ObjectStoreError;
 use carton_provider::CreateContext;
-use carton_scheduler::place_instance;
 use carton_store::{
     ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, RunRecord,
     SessionRecord, StoreError, INSTANCE_DELETED_LABEL,
@@ -120,6 +119,8 @@ async fn enroll_node(
         kvm: false,
         vcpu_free: 0,
         mem_mb_free: 0,
+        vcpu_reserved: 0,
+        mem_mb_reserved: 0,
         instances_running: 0,
         schedulable: false,
         last_seen: Utc::now(),
@@ -156,6 +157,7 @@ async fn rotate_node_token(
         .upsert_node(node)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.nodes.disconnect_host(&host_id).await;
     Ok(Json(EnrollNodeResponse { host_id, token }))
 }
 
@@ -297,9 +299,6 @@ async fn create_instance(
     require_auth(State(state.clone()), &headers).await?;
     enforce_policy(&state, &body.provider.provider_type)?;
 
-    let placement = place_instance(&body);
-    let _ = placement;
-
     let id = InstanceId::new_random();
     let boot = resolve_boot_artifacts(&state, &body).await?;
     let mut labels = body.labels.clone();
@@ -320,13 +319,25 @@ async fn create_instance(
         labels: labels.clone(),
         provider_job_id: None,
     };
-    state
+    let connected = state.nodes.connected_host_ids().await;
+    let node_id = state
         .store
-        .insert_instance(InstanceRecord(pending.clone()))
+        .place_and_insert_instance(
+            state.max_instances_per_tenant,
+            &connected,
+            state.allow_process_local,
+            &body,
+            InstanceRecord::new(pending.clone()),
+        )
         .await
-        .map_err(store_err_status)?;
+        .map_err(|e| match e {
+            StoreError::Conflict(msg) if msg.contains("tenant") => StatusCode::FORBIDDEN,
+            StoreError::Conflict(_) => StatusCode::SERVICE_UNAVAILABLE,
+            _ => store_err_status(e),
+        })?;
 
     let mut resp = pending;
+    resp.node_id = Some(node_id);
     if let Ok(provider) = state.providers.get_for_spec(&body.provider) {
         if provider.validate(&body.provider).is_ok() {
             let ctx = CreateContext {
@@ -365,7 +376,7 @@ async fn create_instance(
         .store
         .replace_instance_guarded(
             InstanceWriteGuard::NotStopped,
-            InstanceRecord(resp.clone()),
+            InstanceRecord::new(resp.clone()),
             ready_event,
         )
         .await
@@ -377,9 +388,18 @@ async fn create_instance(
         resp.status = InstanceStatus::Failed;
         let _ = state
             .store
-            .replace_instance_guarded(InstanceWriteGuard::NotStopped, InstanceRecord(resp), None)
+            .replace_instance_guarded(
+                InstanceWriteGuard::NotStopped,
+                InstanceRecord::new(resp),
+                None,
+            )
             .await;
+        let _ = state.store.release_instance_placement(&id).await;
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    if resp.status == InstanceStatus::Failed {
+        let _ = state.store.release_instance_placement(&id).await;
     }
 
     Ok(Json(resp))
@@ -395,7 +415,7 @@ async fn list_instances(
         .list_instances()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(records.into_iter().map(|r| r.0).collect()))
+    Ok(Json(records.into_iter().map(|r| r.response).collect()))
 }
 
 async fn get_instance(
@@ -410,7 +430,7 @@ async fn get_instance(
         .get_instance(&id)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    Ok(Json(rec.0))
+    Ok(Json(rec.response))
 }
 
 async fn stop_instance(
@@ -425,7 +445,7 @@ async fn stop_instance(
         .get_instance(&id)
         .await
         .map_err(store_err_status)?;
-    teardown_provider_job(&state, &rec.0).await;
+    teardown_provider_job(&state, &rec).await;
     state
         .store
         .stop_instance_row(&id, None)
@@ -446,8 +466,8 @@ async fn delete_instance(
         .get_instance(&id)
         .await
         .map_err(store_err_status)?;
-    let labels = rec.0.labels.clone();
-    teardown_provider_job(&state, &rec.0).await;
+    let labels = rec.labels.clone();
+    teardown_provider_job(&state, &rec).await;
     state
         .store
         .delete_instance_row(
@@ -503,7 +523,7 @@ async fn patch_instance(
             .map_err(store_err_status)?
     };
 
-    Ok(Json(rec.0))
+    Ok(Json(rec.response))
 }
 
 async fn create_run(

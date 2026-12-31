@@ -5,11 +5,15 @@ use std::time::Duration;
 use carton_core::{ArtifactId, InstanceId};
 use carton_events::CartonEvent;
 use carton_store::{
-    open_postgres, ArtifactRecord, EventRetention, InstanceLivePatch, InstanceRecord, NodeRecord,
-    EVENT_LIST_PAGE_SIZE,
+    open_postgres, ArtifactRecord, EventRetention, InstanceLivePatch, InstanceRecord,
+    InstanceWriteGuard, NodeRecord, EVENT_LIST_PAGE_SIZE,
 };
-use carton_wire::{ArtifactKind, ArtifactResponse, InstanceResponse, InstanceStatus};
+use carton_wire::{
+    ArtifactKind, ArtifactResponse, CreateInstanceRequest, InstanceNetwork, InstanceResources,
+    InstanceResponse, InstanceStatus, ProviderRef,
+};
 use chrono::Utc;
+use std::collections::BTreeMap;
 
 struct IsolatedPostgres {
     store: carton_store::SharedStore,
@@ -68,7 +72,7 @@ async fn postgres_persists_instances_and_outbox_across_reconnect() {
     let store = pg.store.clone();
 
     let instance_id = InstanceId::new_random();
-    let instance = InstanceRecord(InstanceResponse {
+    let instance = InstanceRecord::new(InstanceResponse {
         id: instance_id.clone(),
         tenant: "tenant-a".into(),
         node_id: Some("origin-1".into()),
@@ -103,6 +107,8 @@ async fn postgres_persists_instances_and_outbox_across_reconnect() {
             kvm: true,
             vcpu_free: 8,
             mem_mb_free: 16_384,
+            vcpu_reserved: 0,
+            mem_mb_reserved: 0,
             instances_running: 1,
             schedulable: true,
             last_seen: Utc::now(),
@@ -132,8 +138,8 @@ async fn postgres_persists_instances_and_outbox_across_reconnect() {
         .get_instance(&instance_id)
         .await
         .expect("get instance after reopen");
-    assert_eq!(got.0.tenant, "tenant-a");
-    assert_eq!(got.0.status, InstanceStatus::Ready);
+    assert_eq!(got.tenant, "tenant-a");
+    assert_eq!(got.status, InstanceStatus::Ready);
 
     let events = store2
         .list_events_after(None, 10)
@@ -195,7 +201,7 @@ async fn postgres_delete_wins_over_stale_live_patch() {
 
     let id = InstanceId::new_random();
     store
-        .insert_instance(InstanceRecord(InstanceResponse {
+        .insert_instance(InstanceRecord::new(InstanceResponse {
             id: id.clone(),
             tenant: "t".into(),
             node_id: None,
@@ -224,8 +230,8 @@ async fn postgres_delete_wins_over_stale_live_patch() {
     assert!(matches!(err, carton_store::StoreError::Conflict(_)));
 
     let rec = store.get_instance(&id).await.expect("get");
-    assert_eq!(rec.0.status, InstanceStatus::Stopped);
-    assert!(!rec.0.live);
+    assert_eq!(rec.status, InstanceStatus::Stopped);
+    assert!(!rec.live);
 
     drop_isolated_postgres(&pg).await;
 }
@@ -244,7 +250,7 @@ async fn postgres_stop_then_delete_emits_instance_deleted() {
 
     let id = InstanceId::new_random();
     store
-        .insert_instance(InstanceRecord(InstanceResponse {
+        .insert_instance(InstanceRecord::new(InstanceResponse {
             id: id.clone(),
             tenant: "t".into(),
             node_id: None,
@@ -322,7 +328,7 @@ async fn postgres_insert_instance_with_event_is_atomic() {
     let id = InstanceId::new_random();
     let stored = store
         .insert_instance_with_event(
-            InstanceRecord(InstanceResponse {
+            InstanceRecord::new(InstanceResponse {
                 id: id.clone(),
                 tenant: "t".into(),
                 node_id: None,
@@ -347,6 +353,106 @@ async fn postgres_insert_instance_with_event_is_atomic() {
     let events = store.list_events_after(None, 10).await.expect("events");
     assert_eq!(events.len(), 1);
     assert!(store.get_instance(&id).await.is_ok());
+
+    drop_isolated_postgres(&pg).await;
+}
+
+#[tokio::test]
+async fn postgres_placement_releases_capacity_after_ready_delete() {
+    let Ok(pg) = open_isolated_postgres(EventRetention {
+        max_age: Duration::from_secs(3600),
+        max_count: 1000,
+    })
+    .await
+    else {
+        return;
+    };
+    let store = pg.store.clone();
+
+    store
+        .upsert_node(NodeRecord {
+            host_id: "pg-worker".into(),
+            kvm: true,
+            vcpu_free: 8,
+            mem_mb_free: 8192,
+            vcpu_reserved: 0,
+            mem_mb_reserved: 0,
+            instances_running: 0,
+            schedulable: true,
+            last_seen: Utc::now(),
+            token_hash: None,
+        })
+        .await
+        .expect("upsert node");
+
+    let id = InstanceId::new_random();
+    let body = CreateInstanceRequest {
+        name: "pg".into(),
+        tenant: "t".into(),
+        artifact_id: "art".into(),
+        provider: ProviderRef {
+            provider_type: "process-local".into(),
+            preferences: serde_json::Value::Null,
+        },
+        kernel_artifact_id: String::new(),
+        resources: InstanceResources {
+            vcpu: 3,
+            memory_mb: 1536,
+        },
+        network: InstanceNetwork::default(),
+        env: BTreeMap::new(),
+        labels: BTreeMap::new(),
+    };
+    let pending = InstanceRecord::new(InstanceResponse {
+        id: id.clone(),
+        tenant: "t".into(),
+        node_id: None,
+        status: InstanceStatus::Pending,
+        live: false,
+        endpoints: vec![],
+        health: None,
+        labels: BTreeMap::new(),
+        provider_job_id: None,
+    });
+
+    store
+        .place_and_insert_instance(0, &["pg-worker".into()], false, &body, pending)
+        .await
+        .expect("place");
+
+    let mut ready = store.get_instance(&id).await.unwrap().response;
+    ready.status = InstanceStatus::Ready;
+    ready.node_id = Some("pg-worker".into());
+    store
+        .replace_instance_guarded(
+            InstanceWriteGuard::NotStopped,
+            InstanceRecord::new(ready),
+            None,
+        )
+        .await
+        .expect("ready");
+
+    let rec = store.get_instance(&id).await.unwrap();
+    assert_eq!(rec.reserved_vcpu, 3);
+    let node = store.get_node("pg-worker").await.unwrap();
+    assert_eq!(node.vcpu_reserved, 3);
+    assert_eq!(node.mem_mb_reserved, 1536);
+
+    store
+        .delete_instance_row(
+            &id,
+            CartonEvent::InstanceDeleted {
+                instance_id: id.clone(),
+                labels: Default::default(),
+                at: Utc::now(),
+            },
+        )
+        .await
+        .expect("delete");
+
+    let node = store.get_node("pg-worker").await.unwrap();
+    assert_eq!(node.vcpu_reserved, 0);
+    assert_eq!(node.mem_mb_reserved, 0);
 
     drop_isolated_postgres(&pg).await;
 }

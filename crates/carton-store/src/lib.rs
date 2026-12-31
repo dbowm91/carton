@@ -1,6 +1,7 @@
 mod events;
 mod memory;
 mod open;
+mod placement;
 mod postgres;
 mod traits;
 
