@@ -4,7 +4,7 @@ mod node;
 mod runtime;
 
 pub use binder::BinderConfig;
-pub use controller::ControllerConfig;
+pub use controller::{ControllerConfig, NodeWsSection};
 pub use node::NodeConfig;
 pub use runtime::RuntimeSection;
 

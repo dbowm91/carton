@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use carton_config::RuntimeSection;
+use carton_config::{NodeWsSection, RuntimeSection};
 use carton_object_store::ObjectStorage;
 use carton_provider::ProviderRegistry;
 use carton_store::SharedStore;
 
-use crate::node::NodeHub;
+use crate::node::{run_node_watchdog, NodeHub};
 
 pub type SharedObjectStorage = Arc<dyn ObjectStorage>;
 
@@ -20,6 +20,7 @@ pub struct ControllerState {
     pub allow_process_local: bool,
     pub untrusted_requires_microvm: bool,
     pub runtime: RuntimeSection,
+    pub node_ws: NodeWsSection,
 }
 
 impl ControllerState {
@@ -33,6 +34,7 @@ impl ControllerState {
         allow_process_local: bool,
         untrusted_requires_microvm: bool,
         runtime: RuntimeSection,
+        node_ws: NodeWsSection,
     ) -> Self {
         Self {
             store,
@@ -44,6 +46,14 @@ impl ControllerState {
             allow_process_local,
             untrusted_requires_microvm,
             runtime,
+            node_ws,
         }
+    }
+
+    pub fn spawn_background_tasks(self: &Arc<Self>) {
+        let watchdog = self.clone();
+        tokio::spawn(async move {
+            run_node_watchdog((*watchdog).clone()).await;
+        });
     }
 }

@@ -12,18 +12,56 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::agent::NodeCommandHandler;
 
-fn ws_connect_url(controller: &str) -> Result<String, String> {
-    let base = controller.trim_end_matches('/');
-    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else if base.starts_with("ws://") || base.starts_with("wss://") {
-        base.to_string()
-    } else {
-        format!("ws://{base}")
-    };
-    Ok(format!("{ws_base}/v1/node/connect"))
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.to_lowercase();
+    host.starts_with("127.0.0.1")
+        || host.starts_with("localhost")
+        || host.starts_with("[::1]")
+        || host == "::1"
+}
+
+fn loopback_allows_ws(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false)
+}
+
+pub fn ws_connect_url(cfg: &NodeConfig) -> Result<String, String> {
+    let base = cfg.controller.url.trim_end_matches('/');
+    let path = "/v1/node/connect";
+    if let Some(rest) = base.strip_prefix("https://") {
+        return Ok(format!("wss://{rest}{path}"));
+    }
+    if let Some(rest) = base.strip_prefix("http://") {
+        let url = format!("http://{rest}{path}");
+        if cfg.controller.allow_insecure_ws || loopback_allows_ws(&url) {
+            return Ok(format!("ws://{rest}{path}"));
+        }
+        return Ok(format!("wss://{rest}{path}"));
+    }
+    if base.starts_with("wss://") {
+        return Ok(format!("{base}{path}"));
+    }
+    if base.starts_with("ws://") {
+        if cfg.controller.allow_insecure_ws || loopback_allows_ws(base) {
+            return Ok(format!("{base}{path}"));
+        }
+        return Err("ws:// requires controller.allow_insecure_ws or a loopback host".into());
+    }
+    if is_loopback_host(base.split(':').next().unwrap_or(base)) {
+        let url = format!("ws://{base}{path}");
+        if cfg.controller.allow_insecure_ws || loopback_allows_ws(&url) {
+            return Ok(url);
+        }
+    }
+    Ok(format!("wss://{base}{path}"))
+}
+
+fn jittered_backoff(base: Duration) -> Duration {
+    let cap = base.as_millis() as u64;
+    let extra = fastrand::u64(0..=cap / 4);
+    base + Duration::from_millis(extra)
 }
 
 pub async fn run_connect_loop(
@@ -32,7 +70,7 @@ pub async fn run_connect_loop(
     providers: Arc<ProviderRegistry>,
     handler: Arc<dyn NodeCommandHandler>,
 ) {
-    let url = match ws_connect_url(&cfg.controller.url) {
+    let url = match ws_connect_url(&cfg) {
         Ok(u) => u,
         Err(e) => {
             tracing::error!(%e, "invalid controller url");
@@ -45,7 +83,7 @@ pub async fn run_connect_loop(
             Ok(()) => backoff = Duration::from_secs(1),
             Err(e) => tracing::warn!(%e, "node websocket session ended"),
         }
-        tokio::time::sleep(backoff).await;
+        tokio::time::sleep(jittered_backoff(backoff)).await;
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 }

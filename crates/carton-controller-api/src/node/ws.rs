@@ -1,6 +1,9 @@
+use std::time::Duration;
+
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
-use axum::response::IntoResponse;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use carton_node_protocol::{
     encode_message, parse_message, NodeHeartbeat, NodeMessage, RegisterNode,
 };
@@ -9,20 +12,30 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 
-use crate::node_token::{token_fingerprint, verify_node_token};
+use crate::node_token::verify_node_token;
 use crate::state::ControllerState;
+
+const MAX_WS_MESSAGE_BYTES: usize = 65_536;
 
 pub async fn node_connect_ws(
     State(state): State<ControllerState>,
     ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+) -> Response {
+    if !state
+        .nodes
+        .try_admit_unauthenticated(state.node_ws.max_unauthenticated)
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     ws.on_upgrade(move |socket| handle_node_socket(state, socket))
 }
 
 async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
+    let mut pending_guard = Some(PendingRelease(&state.nodes));
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(32);
-    let mut registered_id: Option<String> = None;
+
+    let mut session: Option<(String, u64)> = None;
 
     let forward = tokio::spawn(async move {
         while let Some(text) = rx.recv().await {
@@ -32,12 +45,70 @@ async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
         }
     });
 
-    while let Some(Ok(msg)) = stream.next().await {
+    let register_deadline =
+        tokio::time::sleep(Duration::from_secs(state.node_ws.register_timeout_secs));
+    tokio::pin!(register_deadline);
+
+    loop {
+        let msg = tokio::select! {
+            _ = &mut register_deadline, if session.is_none() => {
+                break;
+            }
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(m)) => m,
+                    _ => break,
+                }
+            }
+        };
+
         let text = match msg {
-            Message::Text(t) => t.to_string(),
+            Message::Text(t) => {
+                let limit = state.node_ws.max_message_bytes.min(MAX_WS_MESSAGE_BYTES);
+                if t.len() > limit {
+                    break;
+                }
+                t.to_string()
+            }
             Message::Close(_) => break,
             _ => continue,
         };
+
+        if session.is_none() {
+            let parsed = match parse_message(&text) {
+                Ok(NodeMessage::Register(reg)) => reg,
+                Ok(_) => break,
+                Err(e) => {
+                    let _ = send_json(
+                        &tx,
+                        &NodeMessage::Error {
+                            message: format!("invalid json: {e}"),
+                        },
+                    )
+                    .await;
+                    break;
+                }
+            };
+            match handle_register(&state, &tx, parsed).await {
+                Ok((host_id, session_id)) => {
+                    pending_guard.take();
+                    session = Some((host_id, session_id));
+                }
+                Err(resp) => {
+                    let _ = send_json(&tx, &resp).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let Some((host_id, session_id)) = session.as_ref() else {
+            break;
+        };
+        let host_id = host_id.clone();
+        let session_id = *session_id;
+
         let parsed = match parse_message(&text) {
             Ok(m) => m,
             Err(e) => {
@@ -53,23 +124,24 @@ async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
         };
 
         match parsed {
-            NodeMessage::Register(reg) => match handle_register(&state, &tx, reg).await {
-                Ok(host_id) => registered_id = Some(host_id),
-                Err(resp) => {
-                    let _ = send_json(&tx, &resp).await;
-                    break;
-                }
-            },
+            NodeMessage::Register(_) => {
+                let _ = send_json(
+                    &tx,
+                    &NodeMessage::Error {
+                        message: "already registered".into(),
+                    },
+                )
+                .await;
+            }
             NodeMessage::Heartbeat(hb) => {
-                if let Some(host_id) = registered_id.as_deref() {
-                    if let Err(e) = apply_heartbeat(&state, host_id, hb).await {
-                        let _ = send_json(&tx, &NodeMessage::Error { message: e }).await;
-                    } else {
-                        let _ = send_json(&tx, &NodeMessage::HeartbeatAck).await;
-                    }
+                if let Err(e) = apply_heartbeat(&state, &host_id, session_id, hb).await {
+                    let _ = send_json(&tx, &NodeMessage::Error { message: e }).await;
+                } else {
+                    let _ = send_json(&tx, &NodeMessage::HeartbeatAck).await;
                 }
             }
             NodeMessage::InstanceStatusReport(report) => {
+                state.nodes.touch(&host_id, session_id).await;
                 tracing::info!(
                     instance_id = %report.instance_id,
                     status = %report.status,
@@ -77,6 +149,7 @@ async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
                 );
             }
             NodeMessage::CommandAck(ack) => {
+                state.nodes.touch(&host_id, session_id).await;
                 tracing::debug!(command_id = %ack.command_id, ok = ack.ok, "node command ack");
             }
             other => {
@@ -91,11 +164,24 @@ async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
         }
     }
 
-    if let Some(host_id) = registered_id.as_deref() {
-        state.nodes.unregister(host_id).await;
-        let _ = mark_offline(&state, host_id).await;
+    if let Some((host_id, session_id)) = session {
+        if state
+            .nodes
+            .unregister_if_current(&host_id, session_id)
+            .await
+        {
+            let _ = mark_offline(&state, &host_id).await;
+        }
     }
     forward.abort();
+}
+
+struct PendingRelease<'a>(&'a crate::node::NodeHub);
+
+impl Drop for PendingRelease<'_> {
+    fn drop(&mut self) {
+        self.0.release_unauthenticated_slot();
+    }
 }
 
 async fn send_json(tx: &mpsc::Sender<String>, msg: &NodeMessage) -> Result<(), String> {
@@ -107,7 +193,7 @@ async fn handle_register(
     state: &ControllerState,
     tx: &mpsc::Sender<String>,
     reg: RegisterNode,
-) -> Result<String, NodeMessage> {
+) -> Result<(String, u64), NodeMessage> {
     if reg.host_id.is_empty() || reg.token.is_empty() {
         return Err(NodeMessage::RegisterAck {
             ok: false,
@@ -115,25 +201,13 @@ async fn handle_register(
         });
     }
 
-    let fp = token_fingerprint(&reg.token);
-    let node_result = state.store.get_node(&reg.host_id).await;
-    match node_result {
-        Ok(existing) => {
-            let Some(hash) = existing.token_hash.as_deref() else {
-                return Err(NodeMessage::RegisterAck {
-                    ok: false,
-                    error: Some("node not enrolled".into()),
-                });
-            };
-            if !verify_node_token(&reg.token, hash) {
-                return Err(NodeMessage::RegisterAck {
-                    ok: false,
-                    error: Some("invalid token".into()),
-                });
-            }
-        }
+    let existing = match state.store.get_node(&reg.host_id).await {
+        Ok(n) => n,
         Err(carton_store::StoreError::NotFound) => {
-            // First connect enrolls the presented token.
+            return Err(NodeMessage::RegisterAck {
+                ok: false,
+                error: Some("node not enrolled".into()),
+            });
         }
         Err(_) => {
             return Err(NodeMessage::RegisterAck {
@@ -141,6 +215,19 @@ async fn handle_register(
                 error: Some("store error".into()),
             });
         }
+    };
+
+    let Some(hash) = existing.token_hash.as_deref() else {
+        return Err(NodeMessage::RegisterAck {
+            ok: false,
+            error: Some("node not enrolled".into()),
+        });
+    };
+    if !verify_node_token(&reg.token, hash) {
+        return Err(NodeMessage::RegisterAck {
+            ok: false,
+            error: Some("invalid token".into()),
+        });
     }
 
     let record = NodeRecord {
@@ -151,7 +238,7 @@ async fn handle_register(
         instances_running: reg.instances_running,
         schedulable: true,
         last_seen: Utc::now(),
-        token_hash: Some(fp),
+        token_hash: existing.token_hash,
     };
     if state.store.upsert_node(record).await.is_err() {
         return Err(NodeMessage::RegisterAck {
@@ -160,7 +247,8 @@ async fn handle_register(
         });
     }
 
-    state.nodes.register(reg.host_id.clone(), tx.clone()).await;
+    let session_id = state.nodes.register(reg.host_id.clone(), tx.clone()).await;
+    state.nodes.touch(&reg.host_id, session_id).await;
     send_json(
         tx,
         &NodeMessage::RegisterAck {
@@ -173,14 +261,16 @@ async fn handle_register(
         ok: false,
         error: Some(e),
     })?;
-    Ok(reg.host_id)
+    Ok((reg.host_id, session_id))
 }
 
 async fn apply_heartbeat(
     state: &ControllerState,
     host_id: &str,
+    session_id: u64,
     hb: NodeHeartbeat,
 ) -> Result<(), String> {
+    state.nodes.touch(host_id, session_id).await;
     let mut node = state
         .store
         .get_node(host_id)
@@ -191,7 +281,6 @@ async fn apply_heartbeat(
     node.mem_mb_free = hb.mem_mb_free;
     node.instances_running = hb.instances_running;
     node.last_seen = Utc::now();
-    node.schedulable = true;
     state
         .store
         .upsert_node(node)
@@ -199,7 +288,7 @@ async fn apply_heartbeat(
         .map_err(|e| e.to_string())
 }
 
-async fn mark_offline(state: &ControllerState, host_id: &str) -> Result<(), String> {
+pub(crate) async fn mark_offline(state: &ControllerState, host_id: &str) -> Result<(), String> {
     let mut node = state
         .store
         .get_node(host_id)
@@ -212,4 +301,23 @@ async fn mark_offline(state: &ControllerState, host_id: &str) -> Result<(), Stri
         .upsert_node(node)
         .await
         .map_err(|e| e.to_string())
+}
+
+pub(crate) async fn run_node_watchdog(state: ControllerState) {
+    let interval =
+        Duration::from_secs(state.node_ws.node_heartbeat_timeout_secs / 2).max(Duration::from_secs(5));
+    loop {
+        tokio::time::sleep(interval).await;
+        let max_idle = Duration::from_secs(state.node_ws.node_heartbeat_timeout_secs);
+        let stale = state.nodes.sweep_stale(max_idle).await;
+        for (host_id, session_id) in stale {
+            if state
+                .nodes
+                .unregister_if_current(&host_id, session_id)
+                .await
+            {
+                let _ = mark_offline(&state, &host_id).await;
+            }
+        }
+    }
 }
