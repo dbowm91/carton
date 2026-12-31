@@ -70,6 +70,11 @@ impl RuntimeSection {
                 "runtime.jailer_uid must be non-zero when use_jailer is true (dedicated unprivileged user)".into(),
             ));
         }
+        if self.use_jailer && self.jailer_gid == 0 {
+            return Err(ConfigError::Validation(
+                "runtime.jailer_gid must be non-zero when use_jailer is true".into(),
+            ));
+        }
         Ok(())
     }
 

@@ -146,6 +146,11 @@ impl NodeConfig {
                 "provider.jailer_uid must be non-zero when use_jailer is enabled".into(),
             ));
         }
+        if jailer && self.provider.jailer_gid == 0 {
+            return Err(ConfigError::Validation(
+                "provider.jailer_gid must be non-zero when use_jailer is enabled".into(),
+            ));
+        }
         Ok(())
     }
 }

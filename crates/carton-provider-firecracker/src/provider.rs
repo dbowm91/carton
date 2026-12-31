@@ -123,7 +123,14 @@ impl Provider for FirecrackerProvider {
                     ProviderStatus::Failed(format!("kvm unavailable for {}", provider_ref.0))
                 });
             };
-            child_exit_status(&mut vm.child)
+            match child_exit_status(&mut vm.child) {
+                Ok(opt) => opt,
+                Err(e) => {
+                    return Ok(ProviderStatus::Failed(format!(
+                        "cannot poll firecracker child: {e}"
+                    )));
+                }
+            }
         };
 
         if let Some(exit) = exited {
@@ -223,7 +230,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_reports_exited_child_not_ready() {
+    async fn status_transitions_from_ready_to_exited() {
         use std::net::Ipv4Addr;
         use std::process::Command;
 
@@ -234,9 +241,7 @@ mod tests {
         };
         let provider = FirecrackerProvider::try_new(runtime.clone()).unwrap();
         let job_id = "fc-exited-test";
-        let mut child = Command::new("false").spawn().expect("false");
-        // Wait for immediate exit so status does not race.
-        let _ = child.wait();
+        let child = Command::new("sleep").arg("60").spawn().expect("sleep");
         let vm = RunningVm {
             job_id: job_id.into(),
             jail_id: "exitedtest".into(),
@@ -251,6 +256,29 @@ mod tests {
             .lock()
             .expect("vm map")
             .insert(job_id.into(), vm);
+
+        assert!(matches!(
+            provider.status(&ProviderJobId(job_id.into())).await,
+            Ok(ProviderStatus::Ready)
+        ));
+
+        provider
+            .vms
+            .lock()
+            .expect("vm map")
+            .get_mut(job_id)
+            .expect("vm")
+            .child
+            .kill()
+            .unwrap();
+        let _ = provider
+            .vms
+            .lock()
+            .expect("vm map")
+            .get_mut(job_id)
+            .expect("vm")
+            .child
+            .wait();
 
         let status = provider
             .status(&ProviderJobId(job_id.into()))

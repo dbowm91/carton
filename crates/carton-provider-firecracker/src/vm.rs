@@ -170,9 +170,9 @@ pub fn spawn_vm(
     })
 }
 
-/// Non-blocking check whether the Firecracker or jailer parent process has exited.
-pub fn child_exit_status(child: &mut Child) -> Option<ExitStatus> {
-    child.try_wait().ok().flatten()
+/// Non-blocking child poll. `Ok(None)` means still running; `Err` is not treated as running.
+pub fn child_exit_status(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+    child.try_wait()
 }
 
 pub fn teardown_vm(
@@ -301,9 +301,9 @@ mod tests {
     #[test]
     fn child_exit_status_detects_finished_process() {
         let mut child = Command::new("false").spawn().expect("false");
-        assert!(child_exit_status(&mut child).is_none());
+        assert_eq!(child_exit_status(&mut child).unwrap(), None);
         let _ = child.wait();
-        assert!(child_exit_status(&mut child).is_some());
+        assert!(child_exit_status(&mut child).unwrap().is_some());
     }
 
     #[test]
