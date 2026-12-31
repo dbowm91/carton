@@ -156,7 +156,6 @@ async fn unknown_host_and_bad_token_rejected() {
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
     let token = enroll(&client, &base, "known").await;
-    let ws_url = format!("ws://{addr}/v1/node/connect");
 
     assert!(!register_ws(&addr, "not-enrolled", &token).await);
     assert!(!register_ws(&addr, "known", "wrong-token").await);
