@@ -7,7 +7,10 @@ use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 use carton_events::CartonEvent;
 use carton_provider::CreateContext;
 use carton_scheduler::place_instance;
-use carton_store::{ArtifactRecord, InstanceRecord, RunRecord, SessionRecord};
+use carton_store::{
+    ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, RunRecord,
+    SessionRecord, StoreError,
+};
 use carton_wire::{
     ArtifactResponse, BinderApplyFailedRequest, CreateInstanceRequest, CreateRunRequest,
     CreateSessionRequest, InstanceResponse, InstanceStatus, PatchInstanceRequest,
@@ -101,10 +104,6 @@ async fn create_instance(
     let _ = placement;
 
     let id = InstanceId::new_random();
-    let mut status = InstanceStatus::Pending;
-    let mut endpoints = vec![];
-    let mut provider_job_id = None;
-
     let boot = resolve_boot_artifacts(&state, &body).await?;
     let mut labels = body.labels.clone();
     labels.insert(
@@ -112,6 +111,24 @@ async fn create_instance(
         body.provider.provider_type.clone(),
     );
 
+    let pending = InstanceResponse {
+        id: id.clone(),
+        tenant: body.tenant.clone(),
+        node_id: None,
+        status: InstanceStatus::Pending,
+        live: false,
+        endpoints: vec![],
+        health: None,
+        labels: labels.clone(),
+        provider_job_id: None,
+    };
+    state
+        .store
+        .insert_instance(InstanceRecord(pending.clone()))
+        .await
+        .map_err(store_err_status)?;
+
+    let mut resp = pending;
     if let Ok(provider) = state.providers.get_for_spec(&body.provider) {
         if provider.validate(&body.provider).is_ok() {
             let ctx = CreateContext {
@@ -124,45 +141,42 @@ async fn create_instance(
                 boot,
             };
             if let Ok((job, eps)) = provider.create(ctx).await {
-                status = InstanceStatus::Ready;
-                endpoints = eps;
-                provider_job_id = Some(job.id.0);
+                resp.status = InstanceStatus::Ready;
+                resp.endpoints = eps;
+                resp.provider_job_id = Some(job.id.0);
             } else {
-                status = InstanceStatus::Failed;
+                resp.status = InstanceStatus::Failed;
             }
         } else {
-            status = InstanceStatus::Failed;
+            resp.status = InstanceStatus::Failed;
         }
     }
 
-    let resp = InstanceResponse {
-        id: id.clone(),
-        tenant: body.tenant.clone(),
-        node_id: None,
-        status,
-        live: false,
-        endpoints,
-        health: None,
-        labels,
-        provider_job_id,
+    let ready_event = if resp.status == InstanceStatus::Ready {
+        Some(CartonEvent::InstanceReady {
+            instance_id: id.clone(),
+            endpoints: resp.endpoints.clone(),
+            labels: resp.labels.clone(),
+            at: Utc::now(),
+        })
+    } else {
+        None
     };
-    state
-        .store
-        .insert_instance(InstanceRecord(resp.clone()))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    if resp.status == InstanceStatus::Ready {
-        emit_event(
-            &state,
-            CartonEvent::InstanceReady {
-                instance_id: id,
-                endpoints: resp.endpoints.clone(),
-                labels: resp.labels.clone(),
-                at: Utc::now(),
-            },
+    if state
+        .store
+        .replace_instance_guarded(
+            InstanceWriteGuard::NotStopped,
+            InstanceRecord(resp.clone()),
+            ready_event,
         )
-        .await;
+        .await
+        .is_err()
+    {
+        if resp.provider_job_id.is_some() {
+            teardown_provider_job(&state, &resp).await;
+        }
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     Ok(Json(resp))
@@ -203,18 +217,17 @@ async fn stop_instance(
 ) -> Result<StatusCode, StatusCode> {
     require_auth(State(state.clone()), &headers).await?;
     let id = InstanceId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
-    let mut rec = state
+    let rec = state
         .store
         .get_instance(&id)
         .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+        .map_err(store_err_status)?;
     teardown_provider_job(&state, &rec.0).await;
-    rec.0.status = InstanceStatus::Stopped;
     state
         .store
-        .update_instance(rec)
+        .stop_instance_row(&id, None)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(store_err_status)?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -225,29 +238,25 @@ async fn delete_instance(
 ) -> Result<StatusCode, StatusCode> {
     require_auth(State(state.clone()), &headers).await?;
     let id = InstanceId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
-    let mut rec = state
+    let rec = state
         .store
         .get_instance(&id)
         .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+        .map_err(store_err_status)?;
     let labels = rec.0.labels.clone();
     teardown_provider_job(&state, &rec.0).await;
-    rec.0.live = false;
-    rec.0.status = InstanceStatus::Stopped;
     state
         .store
-        .update_instance(rec)
+        .stop_instance_row(
+            &id,
+            Some(CartonEvent::InstanceDeleted {
+                instance_id: id.clone(),
+                labels,
+                at: Utc::now(),
+            }),
+        )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    emit_event(
-        &state,
-        CartonEvent::InstanceDeleted {
-            instance_id: id,
-            labels,
-            at: Utc::now(),
-        },
-    )
-    .await;
+        .map_err(store_err_status)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -259,41 +268,37 @@ async fn patch_instance(
 ) -> Result<Json<InstanceResponse>, StatusCode> {
     require_binder_auth(&state, &headers).await?;
     let id = InstanceId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
-    let mut rec = state
-        .store
-        .get_instance(&id)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-
     let Some(live) = body.live else {
         return Err(StatusCode::BAD_REQUEST);
     };
-    if live {
-        if rec.0.status != InstanceStatus::Ready {
-            return Err(StatusCode::CONFLICT);
-        }
-        rec.0.live = true;
+    let rec = if live {
         state
             .store
-            .update_instance(rec.clone())
+            .patch_instance_live(
+                InstanceLivePatch {
+                    instance_id: id.clone(),
+                    live: true,
+                },
+                Some(CartonEvent::InstanceLive {
+                    instance_id: id.clone(),
+                    at: Utc::now(),
+                }),
+            )
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        emit_event(
-            &state,
-            CartonEvent::InstanceLive {
-                instance_id: id.clone(),
-                at: Utc::now(),
-            },
-        )
-        .await;
+            .map_err(store_err_status)?
     } else {
-        rec.0.live = false;
         state
             .store
-            .update_instance(rec.clone())
+            .patch_instance_live(
+                InstanceLivePatch {
+                    instance_id: id.clone(),
+                    live: false,
+                },
+                None,
+            )
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
+            .map_err(store_err_status)?
+    };
 
     Ok(Json(rec.0))
 }
@@ -413,6 +418,14 @@ async fn binder_apply_failed(
 async fn emit_event(state: &ControllerState, event: CartonEvent) {
     if let Err(err) = state.store.append_event(event).await {
         tracing::warn!(%err, "failed to append lifecycle event");
+    }
+}
+
+fn store_err_status(err: StoreError) -> StatusCode {
+    match err {
+        StoreError::NotFound => StatusCode::NOT_FOUND,
+        StoreError::Conflict(_) => StatusCode::CONFLICT,
+        StoreError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 

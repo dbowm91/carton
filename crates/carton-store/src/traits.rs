@@ -28,7 +28,7 @@ pub struct RunRecord(pub RunResponse);
 #[derive(Debug, Clone)]
 pub struct SessionRecord(pub SessionResponse);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NodeRecord {
     pub host_id: String,
     pub kvm: bool,
@@ -41,6 +41,39 @@ pub struct NodeRecord {
     pub token_hash: Option<String>,
 }
 
+impl std::fmt::Debug for NodeRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeRecord")
+            .field("host_id", &self.host_id)
+            .field("kvm", &self.kvm)
+            .field("vcpu_free", &self.vcpu_free)
+            .field("mem_mb_free", &self.mem_mb_free)
+            .field("instances_running", &self.instances_running)
+            .field("schedulable", &self.schedulable)
+            .field("last_seen", &self.last_seen)
+            .field(
+                "token_hash",
+                &self.token_hash.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Guards conditional instance writes against racing lifecycle transitions.
+#[derive(Debug, Clone, Copy)]
+pub enum InstanceWriteGuard {
+    /// Row must not already be `stopped` (create finalize, stop, delete).
+    NotStopped,
+    /// Binder `live` patch only when `ready`.
+    StatusReady,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstanceLivePatch {
+    pub instance_id: InstanceId,
+    pub live: bool,
+}
+
 #[async_trait]
 pub trait Store: Send + Sync {
     fn subscribe_events(&self) -> broadcast::Receiver<StoredEvent>;
@@ -51,6 +84,35 @@ pub trait Store: Send + Sync {
     async fn insert_instance(&self, record: InstanceRecord) -> Result<(), StoreError>;
     async fn get_instance(&self, id: &InstanceId) -> Result<InstanceRecord, StoreError>;
     async fn update_instance(&self, record: InstanceRecord) -> Result<(), StoreError>;
+
+    /// Atomically persist the instance row and optional outbox event; broadcast after commit.
+    async fn insert_instance_with_event(
+        &self,
+        record: InstanceRecord,
+        event: Option<CartonEvent>,
+    ) -> Result<Option<StoredEvent>, StoreError>;
+
+    /// Replace instance row only when the guard matches; optional event in the same transaction.
+    async fn replace_instance_guarded(
+        &self,
+        guard: InstanceWriteGuard,
+        record: InstanceRecord,
+        event: Option<CartonEvent>,
+    ) -> Result<Option<StoredEvent>, StoreError>;
+
+    /// Set `live` only when instance is `ready` (binder patch).
+    async fn patch_instance_live(
+        &self,
+        patch: InstanceLivePatch,
+        event: Option<CartonEvent>,
+    ) -> Result<InstanceRecord, StoreError>;
+
+    /// Mark stopped + clear `live` when not already stopped; returns previous row when updated.
+    async fn stop_instance_row(
+        &self,
+        id: &InstanceId,
+        event: Option<CartonEvent>,
+    ) -> Result<Option<InstanceRecord>, StoreError>;
     async fn list_instances(&self) -> Result<Vec<InstanceRecord>, StoreError>;
     async fn count_instances_for_tenant(&self, tenant: &str) -> Result<u32, StoreError>;
 

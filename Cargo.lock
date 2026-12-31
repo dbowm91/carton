@@ -285,11 +285,13 @@ dependencies = [
  "http-body-util",
  "reqwest",
  "serde_json",
+ "sqlx",
  "tempfile",
  "tokio",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "wiremock",
 ]
@@ -517,6 +519,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

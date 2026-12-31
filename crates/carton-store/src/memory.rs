@@ -8,10 +8,12 @@ use tokio::sync::broadcast;
 
 use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 
-use crate::events::{event_age, EventRetention};
+use crate::events::{clamp_event_list_limit, event_age, EventRetention};
 use crate::traits::{
-    ArtifactRecord, InstanceRecord, NodeRecord, RunRecord, SessionRecord, Store, StoreError,
+    ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, RunRecord,
+    SessionRecord, Store, StoreError,
 };
+use carton_wire::InstanceStatus;
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
@@ -73,6 +75,13 @@ impl InMemoryStore {
         drop(guard);
         let _ = self.event_tx.send(stored.clone());
         Ok(stored)
+    }
+
+    fn guard_allows(guard: InstanceWriteGuard, status: &InstanceStatus) -> bool {
+        match guard {
+            InstanceWriteGuard::NotStopped => *status != InstanceStatus::Stopped,
+            InstanceWriteGuard::StatusReady => *status == InstanceStatus::Ready,
+        }
     }
 
     fn list_events_after_inner(
@@ -137,6 +146,101 @@ impl Store for InMemoryStore {
             .ok_or(StoreError::NotFound)
     }
 
+    async fn insert_instance_with_event(
+        &self,
+        record: InstanceRecord,
+        event: Option<CartonEvent>,
+    ) -> Result<Option<StoredEvent>, StoreError> {
+        self.insert_instance(record).await?;
+        Ok(match event {
+            Some(e) => Some(self.append_event_inner(e)?),
+            None => None,
+        })
+    }
+
+    async fn replace_instance_guarded(
+        &self,
+        guard: InstanceWriteGuard,
+        record: InstanceRecord,
+        event: Option<CartonEvent>,
+    ) -> Result<Option<StoredEvent>, StoreError> {
+        let id = record.0.id.as_str().to_string();
+        let mut guard_map = self
+            .instances
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        use std::collections::hash_map::Entry;
+        match guard_map.entry(id) {
+            Entry::Occupied(mut slot) => {
+                if !Self::guard_allows(guard, &slot.get().0.status) {
+                    return Err(StoreError::Conflict(
+                        "instance lifecycle guard rejected update".into(),
+                    ));
+                }
+                slot.insert(record);
+            }
+            Entry::Vacant(_) => return Err(StoreError::NotFound),
+        }
+        drop(guard_map);
+        Ok(match event {
+            Some(e) => Some(self.append_event_inner(e)?),
+            None => None,
+        })
+    }
+
+    async fn patch_instance_live(
+        &self,
+        patch: InstanceLivePatch,
+        event: Option<CartonEvent>,
+    ) -> Result<InstanceRecord, StoreError> {
+        let id = patch.instance_id.as_str().to_string();
+        let mut guard_map = self
+            .instances
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let rec = guard_map.get_mut(&id).ok_or(StoreError::NotFound)?;
+        if rec.0.status != InstanceStatus::Ready {
+            return Err(StoreError::Conflict(
+                "live patch requires ready status".into(),
+            ));
+        }
+        rec.0.live = patch.live;
+        let out = rec.clone();
+        drop(guard_map);
+        if patch.live {
+            if let Some(e) = event {
+                self.append_event_inner(e)?;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn stop_instance_row(
+        &self,
+        id: &InstanceId,
+        event: Option<CartonEvent>,
+    ) -> Result<Option<InstanceRecord>, StoreError> {
+        let key = id.as_str().to_string();
+        let mut guard_map = self
+            .instances
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let Some(rec) = guard_map.get_mut(&key) else {
+            return Err(StoreError::NotFound);
+        };
+        if rec.0.status == InstanceStatus::Stopped {
+            return Ok(None);
+        }
+        rec.0.status = InstanceStatus::Stopped;
+        rec.0.live = false;
+        let out = rec.clone();
+        drop(guard_map);
+        if let Some(e) = event {
+            self.append_event_inner(e)?;
+        }
+        Ok(Some(out))
+    }
+
     async fn update_instance(&self, record: InstanceRecord) -> Result<(), StoreError> {
         let id = record.0.id.as_str().to_string();
         let mut guard = self
@@ -162,7 +266,6 @@ impl Store for InMemoryStore {
     }
 
     async fn count_instances_for_tenant(&self, tenant: &str) -> Result<u32, StoreError> {
-        use carton_wire::InstanceStatus;
         let guard = self
             .instances
             .read()
@@ -257,6 +360,6 @@ impl Store for InMemoryStore {
         after_id: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredEvent>, StoreError> {
-        self.list_events_after_inner(after_id, limit)
+        self.list_events_after_inner(after_id, clamp_event_list_limit(limit))
     }
 }

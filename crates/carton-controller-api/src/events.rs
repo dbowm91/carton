@@ -7,6 +7,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use carton_events::StoredEvent;
+use carton_store::{Store, EVENT_LIST_PAGE_SIZE};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::auth::{verify_api_key, verify_binder_api_key};
@@ -26,16 +27,14 @@ pub async fn events_sse(
 
     let last_event_id = parse_last_event_id(&headers);
     let store = state.store.clone();
-    let mut live = store.subscribe_events();
-    let replay = store
-        .list_events_after(last_event_id, usize::MAX)
+    let replay = load_replay(store.as_ref(), last_event_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut cursor = last_event_id.unwrap_or(0);
+    let mut live = store.subscribe_events();
+    let mut cursor = replay.last_id();
 
     let sse_stream = stream! {
-        for stored in replay {
-            cursor = stored.id;
+        for stored in replay.events {
             yield sse_item(stored);
         }
         loop {
@@ -46,12 +45,14 @@ pub async fn events_sse(
                 }
                 Ok(_) => {}
                 Err(RecvError::Lagged(_)) => {
-                    if let Ok(catch_up) = store.list_events_after(Some(cursor), usize::MAX).await {
-                        for stored in catch_up {
-                            if stored.id > cursor {
-                                cursor = stored.id;
-                                yield sse_item(stored);
-                            }
+                    let catch_up = match load_replay(store.as_ref(), Some(cursor)).await {
+                        Ok(r) => r,
+                        Err(_) => break,
+                    };
+                    for stored in catch_up.events {
+                        if stored.id > cursor {
+                            cursor = stored.id;
+                            yield sse_item(stored);
                         }
                     }
                 }
@@ -65,6 +66,41 @@ pub async fn events_sse(
             .interval(Duration::from_secs(15))
             .text("heartbeat"),
     ))
+}
+
+struct ReplayBatch {
+    events: Vec<StoredEvent>,
+}
+
+impl ReplayBatch {
+    fn last_id(&self) -> u64 {
+        self.events.last().map(|e| e.id).unwrap_or(0)
+    }
+}
+
+async fn load_replay(
+    store: &dyn Store,
+    after_id: Option<u64>,
+) -> Result<ReplayBatch, carton_store::StoreError> {
+    let mut cursor = after_id.unwrap_or(0);
+    let mut events = Vec::new();
+    loop {
+        let batch = store
+            .list_events_after(Some(cursor), EVENT_LIST_PAGE_SIZE)
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        for stored in batch {
+            cursor = stored.id;
+            events.push(stored);
+        }
+        if batch_len < EVENT_LIST_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(ReplayBatch { events })
 }
 
 fn sse_item(stored: StoredEvent) -> Result<Event, Infallible> {

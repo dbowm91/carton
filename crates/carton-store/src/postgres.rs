@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
@@ -11,9 +12,10 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tokio::sync::broadcast;
 
-use crate::events::EventRetention;
+use crate::events::{clamp_event_list_limit, EventRetention};
 use crate::traits::{
-    ArtifactRecord, InstanceRecord, NodeRecord, RunRecord, SessionRecord, Store, StoreError,
+    ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, RunRecord,
+    SessionRecord, Store, StoreError,
 };
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
@@ -33,6 +35,7 @@ impl PostgresStore {
     ) -> Result<Self, StoreError> {
         let pool = PgPoolOptions::new()
             .max_connections(8)
+            .acquire_timeout(Duration::from_secs(5))
             .connect(database_url)
             .await
             .map_err(|e| StoreError::Internal(format!("postgres connect: {e}")))?;
@@ -99,6 +102,130 @@ impl PostgresStore {
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
         }
         Ok(())
+    }
+
+    fn broadcast_event(&self, stored: &StoredEvent) {
+        let _ = self.event_tx.send(stored.clone());
+    }
+
+    async fn trim_outbox_best_effort(&self) {
+        if let Err(err) = self.trim_outbox().await {
+            tracing::warn!(%err, "event outbox trim failed after append");
+        }
+    }
+
+    async fn insert_outbox_event(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: CartonEvent,
+    ) -> Result<StoredEvent, StoreError> {
+        let payload =
+            serde_json::to_value(&event).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let row: (i64,) =
+            sqlx::query_as("INSERT INTO events_outbox (payload) VALUES ($1) RETURNING id")
+                .bind(payload)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(StoredEvent {
+            id: row.0 as u64,
+            payload: event,
+        })
+    }
+
+    async fn exec_insert_instance(
+        &self,
+        executor: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
+        record: &InstanceRecord,
+    ) -> Result<(), StoreError> {
+        let i = &record.0;
+        sqlx::query(
+            r#"
+            INSERT INTO instances (
+                id, tenant, node_id, status, live, endpoints, health, labels, provider_job_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            "#,
+        )
+        .bind(i.id.as_str())
+        .bind(&i.tenant)
+        .bind(&i.node_id)
+        .bind(instance_status_str(&i.status))
+        .bind(i.live)
+        .bind(serde_json::to_value(&i.endpoints).map_err(|e| StoreError::Internal(e.to_string()))?)
+        .bind(
+            i.health
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|e| StoreError::Internal(e.to_string()))?,
+        )
+        .bind(serde_json::to_value(&i.labels).map_err(|e| StoreError::Internal(e.to_string()))?)
+        .bind(&i.provider_job_id)
+        .execute(executor)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn exec_update_instance(
+        &self,
+        executor: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
+        record: &InstanceRecord,
+        guard: Option<InstanceWriteGuard>,
+    ) -> Result<u64, StoreError> {
+        let i = &record.0;
+        let (sql, _) = match guard {
+            None => (
+                r#"
+                UPDATE instances SET
+                    tenant = $2, node_id = $3, status = $4, live = $5,
+                    endpoints = $6, health = $7, labels = $8, provider_job_id = $9
+                WHERE id = $1
+                "#,
+                (),
+            ),
+            Some(InstanceWriteGuard::NotStopped) => (
+                r#"
+                UPDATE instances SET
+                    tenant = $2, node_id = $3, status = $4, live = $5,
+                    endpoints = $6, health = $7, labels = $8, provider_job_id = $9
+                WHERE id = $1 AND status <> 'stopped'
+                "#,
+                (),
+            ),
+            Some(InstanceWriteGuard::StatusReady) => (
+                r#"
+                UPDATE instances SET
+                    tenant = $2, node_id = $3, status = $4, live = $5,
+                    endpoints = $6, health = $7, labels = $8, provider_job_id = $9
+                WHERE id = $1 AND status = 'ready'
+                "#,
+                (),
+            ),
+        };
+        let result = sqlx::query(sql)
+            .bind(i.id.as_str())
+            .bind(&i.tenant)
+            .bind(&i.node_id)
+            .bind(instance_status_str(&i.status))
+            .bind(i.live)
+            .bind(
+                serde_json::to_value(&i.endpoints)
+                    .map_err(|e| StoreError::Internal(e.to_string()))?,
+            )
+            .bind(
+                i.health
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?,
+            )
+            .bind(serde_json::to_value(&i.labels).map_err(|e| StoreError::Internal(e.to_string()))?)
+            .bind(&i.provider_job_id)
+            .execute(executor)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(result.rows_affected())
     }
 }
 
@@ -195,7 +322,11 @@ impl Store for PostgresStore {
             r#"
             INSERT INTO artifacts (id, kind, digest, replication_status, source)
             VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (id) DO NOTHING
+            ON CONFLICT (id) DO UPDATE SET
+                kind = EXCLUDED.kind,
+                digest = EXCLUDED.digest,
+                replication_status = EXCLUDED.replication_status,
+                source = EXCLUDED.source
             "#,
         )
         .bind(a.id.as_str())
@@ -230,33 +361,7 @@ impl Store for PostgresStore {
     }
 
     async fn insert_instance(&self, record: InstanceRecord) -> Result<(), StoreError> {
-        let i = &record.0;
-        sqlx::query(
-            r#"
-            INSERT INTO instances (
-                id, tenant, node_id, status, live, endpoints, health, labels, provider_job_id
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            "#,
-        )
-        .bind(i.id.as_str())
-        .bind(&i.tenant)
-        .bind(&i.node_id)
-        .bind(instance_status_str(&i.status))
-        .bind(i.live)
-        .bind(serde_json::to_value(&i.endpoints).map_err(|e| StoreError::Internal(e.to_string()))?)
-        .bind(
-            i.health
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .map_err(|e| StoreError::Internal(e.to_string()))?,
-        )
-        .bind(serde_json::to_value(&i.labels).map_err(|e| StoreError::Internal(e.to_string()))?)
-        .bind(&i.provider_job_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
-        Ok(())
+        self.exec_insert_instance(&self.pool, &record).await
     }
 
     async fn get_instance(&self, id: &InstanceId) -> Result<InstanceRecord, StoreError> {
@@ -336,6 +441,202 @@ impl Store for PostgresStore {
             return Err(StoreError::NotFound);
         }
         Ok(())
+    }
+
+    async fn insert_instance_with_event(
+        &self,
+        record: InstanceRecord,
+        event: Option<CartonEvent>,
+    ) -> Result<Option<StoredEvent>, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        self.exec_insert_instance(&mut *tx, &record).await?;
+        let stored = match event {
+            Some(e) => Some(self.insert_outbox_event(&mut tx, e).await?),
+            None => None,
+        };
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if let Some(ref s) = stored {
+            self.last_event_id.store(s.id, Ordering::SeqCst);
+            self.broadcast_event(s);
+            self.trim_outbox_best_effort().await;
+        }
+        Ok(stored)
+    }
+
+    async fn replace_instance_guarded(
+        &self,
+        guard: InstanceWriteGuard,
+        record: InstanceRecord,
+        event: Option<CartonEvent>,
+    ) -> Result<Option<StoredEvent>, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let affected = self
+            .exec_update_instance(&mut *tx, &record, Some(guard))
+            .await?;
+        if affected == 0 {
+            if self.get_instance(&record.0.id).await.is_err() {
+                return Err(StoreError::NotFound);
+            }
+            return Err(StoreError::Conflict(
+                "instance lifecycle guard rejected update".into(),
+            ));
+        }
+        let stored = match event {
+            Some(e) => Some(self.insert_outbox_event(&mut tx, e).await?),
+            None => None,
+        };
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if let Some(ref s) = stored {
+            self.last_event_id.store(s.id, Ordering::SeqCst);
+            self.broadcast_event(s);
+            self.trim_outbox_best_effort().await;
+        }
+        Ok(stored)
+    }
+
+    async fn patch_instance_live(
+        &self,
+        patch: InstanceLivePatch,
+        event: Option<CartonEvent>,
+    ) -> Result<InstanceRecord, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let row: Option<(
+            String,
+            String,
+            Option<String>,
+            String,
+            bool,
+            JsonValue,
+            Option<JsonValue>,
+            JsonValue,
+            Option<String>,
+        )> = sqlx::query_as(
+            r#"
+            UPDATE instances SET live = $2
+            WHERE id = $1 AND status = 'ready'
+            RETURNING id, tenant, node_id, status, live, endpoints, health, labels, provider_job_id
+            "#,
+        )
+        .bind(patch.instance_id.as_str())
+        .bind(patch.live)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let Some((id, tenant, node_id, status, live, endpoints, health, labels, provider_job_id)) =
+            row
+        else {
+            return Err(StoreError::Conflict(
+                "live patch requires ready status".into(),
+            ));
+        };
+        let record = row_to_instance(InstanceRow {
+            id,
+            tenant,
+            node_id,
+            status,
+            live,
+            endpoints,
+            health,
+            labels,
+            provider_job_id,
+        })?;
+        if patch.live {
+            if let Some(e) = event {
+                let stored = self.insert_outbox_event(&mut tx, e).await?;
+                tx.commit()
+                    .await
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                self.last_event_id.store(stored.id, Ordering::SeqCst);
+                self.broadcast_event(&stored);
+                self.trim_outbox_best_effort().await;
+                return Ok(record);
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(record)
+    }
+
+    async fn stop_instance_row(
+        &self,
+        id: &InstanceId,
+        event: Option<CartonEvent>,
+    ) -> Result<Option<InstanceRecord>, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let row: Option<(
+            String,
+            String,
+            Option<String>,
+            String,
+            bool,
+            JsonValue,
+            Option<JsonValue>,
+            JsonValue,
+            Option<String>,
+        )> = sqlx::query_as(
+            r#"
+            UPDATE instances SET status = 'stopped', live = false
+            WHERE id = $1 AND status <> 'stopped'
+            RETURNING id, tenant, node_id, status, live, endpoints, health, labels, provider_job_id
+            "#,
+        )
+        .bind(id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let Some((id, tenant, node_id, status, live, endpoints, health, labels, provider_job_id)) =
+            row
+        else {
+            tx.commit()
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            return Ok(None);
+        };
+        let record = row_to_instance(InstanceRow {
+            id,
+            tenant,
+            node_id,
+            status,
+            live,
+            endpoints,
+            health,
+            labels,
+            provider_job_id,
+        })?;
+        let stored = match event {
+            Some(e) => Some(self.insert_outbox_event(&mut tx, e).await?),
+            None => None,
+        };
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if let Some(ref s) = stored {
+            self.last_event_id.store(s.id, Ordering::SeqCst);
+            self.broadcast_event(s);
+            self.trim_outbox_best_effort().await;
+        }
+        Ok(Some(record))
     }
 
     async fn list_instances(&self) -> Result<Vec<InstanceRecord>, StoreError> {
@@ -591,8 +892,8 @@ impl Store for PostgresStore {
         let id = row.0 as u64;
         self.last_event_id.store(id, Ordering::SeqCst);
         let stored = StoredEvent { id, payload: event };
-        let _ = self.event_tx.send(stored.clone());
-        self.trim_outbox().await?;
+        self.broadcast_event(&stored);
+        self.trim_outbox_best_effort().await;
         Ok(stored)
     }
 
@@ -602,7 +903,7 @@ impl Store for PostgresStore {
         limit: usize,
     ) -> Result<Vec<StoredEvent>, StoreError> {
         let after = after_id.unwrap_or(0) as i64;
-        let limit = limit as i64;
+        let limit = i64::try_from(clamp_event_list_limit(limit)).unwrap_or(i64::MAX);
         let rows: Vec<(i64, JsonValue)> = sqlx::query_as(
             r#"
             SELECT id, payload FROM events_outbox

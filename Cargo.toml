@@ -154,6 +154,8 @@ carton-core = { workspace = true }
 carton-wire = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
+url = { workspace = true }
+sqlx = { workspace = true }
 
 [[test]]
 name = "controller_api_roundtrip"

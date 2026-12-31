@@ -2,6 +2,9 @@ use std::time::Duration;
 
 use carton_events::CartonEvent;
 
+/// Maximum rows fetched per `list_events_after` call (avoids invalid SQL `LIMIT`).
+pub const EVENT_LIST_PAGE_SIZE: usize = 1024;
+
 #[derive(Debug, Clone)]
 pub struct EventRetention {
     pub max_age: Duration,
@@ -42,4 +45,8 @@ pub fn event_age(event: &CartonEvent) -> Duration {
     };
     let now = chrono::Utc::now();
     (now - at).to_std().unwrap_or(Duration::ZERO)
+}
+
+pub fn clamp_event_list_limit(limit: usize) -> usize {
+    limit.min(EVENT_LIST_PAGE_SIZE)
 }
