@@ -304,8 +304,8 @@ pub(crate) async fn mark_offline(state: &ControllerState, host_id: &str) -> Resu
 }
 
 pub(crate) async fn run_node_watchdog(state: ControllerState) {
-    let interval =
-        Duration::from_secs(state.node_ws.node_heartbeat_timeout_secs / 2).max(Duration::from_secs(5));
+    let interval = Duration::from_secs(state.node_ws.node_heartbeat_timeout_secs / 2)
+        .max(Duration::from_secs(5));
     loop {
         tokio::time::sleep(interval).await;
         let max_idle = Duration::from_secs(state.node_ws.node_heartbeat_timeout_secs);
