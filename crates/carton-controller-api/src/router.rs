@@ -327,7 +327,7 @@ async fn create_instance(
             &connected,
             state.allow_process_local,
             &body,
-            InstanceRecord(pending.clone()),
+            InstanceRecord::new(pending.clone()),
         )
         .await
         .map_err(|e| match e {
@@ -376,7 +376,7 @@ async fn create_instance(
         .store
         .replace_instance_guarded(
             InstanceWriteGuard::NotStopped,
-            InstanceRecord(resp.clone()),
+            InstanceRecord::new(resp.clone()),
             ready_event,
         )
         .await
@@ -388,7 +388,11 @@ async fn create_instance(
         resp.status = InstanceStatus::Failed;
         let _ = state
             .store
-            .replace_instance_guarded(InstanceWriteGuard::NotStopped, InstanceRecord(resp), None)
+            .replace_instance_guarded(
+                InstanceWriteGuard::NotStopped,
+                InstanceRecord::new(resp),
+                None,
+            )
             .await;
         let _ = state.store.release_instance_placement(&id).await;
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
@@ -411,7 +415,7 @@ async fn list_instances(
         .list_instances()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(records.into_iter().map(|r| r.0).collect()))
+    Ok(Json(records.into_iter().map(|r| r.response).collect()))
 }
 
 async fn get_instance(
@@ -426,7 +430,7 @@ async fn get_instance(
         .get_instance(&id)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    Ok(Json(rec.0))
+    Ok(Json(rec.response))
 }
 
 async fn stop_instance(
@@ -441,7 +445,7 @@ async fn stop_instance(
         .get_instance(&id)
         .await
         .map_err(store_err_status)?;
-    teardown_provider_job(&state, &rec.0).await;
+    teardown_provider_job(&state, &rec).await;
     state
         .store
         .stop_instance_row(&id, None)
@@ -462,8 +466,8 @@ async fn delete_instance(
         .get_instance(&id)
         .await
         .map_err(store_err_status)?;
-    let labels = rec.0.labels.clone();
-    teardown_provider_job(&state, &rec.0).await;
+    let labels = rec.labels.clone();
+    teardown_provider_job(&state, &rec).await;
     state
         .store
         .delete_instance_row(
@@ -519,7 +523,7 @@ async fn patch_instance(
             .map_err(store_err_status)?
     };
 
-    Ok(Json(rec.0))
+    Ok(Json(rec.response))
 }
 
 async fn create_run(

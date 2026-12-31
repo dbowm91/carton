@@ -10,8 +10,7 @@ use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 
 use crate::events::{clamp_event_list_limit, event_age, EventRetention};
 use crate::placement::{
-    active_tenant_instance_count, pick_node_id, placement_needs, release_from_labels,
-    reserve_on_node, stamp_placement_labels,
+    active_tenant_instance_count, pick_node_id, placement_needs, release_on_node, reserve_on_node,
 };
 use crate::traits::{
     ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, RunRecord,
@@ -133,7 +132,7 @@ impl Store for InMemoryStore {
     }
 
     async fn insert_instance(&self, record: InstanceRecord) -> Result<(), StoreError> {
-        let id = record.0.id.as_str().to_string();
+        let id = record.id.as_str().to_string();
         self.instances
             .write()
             .map_err(|e| StoreError::Internal(e.to_string()))?
@@ -168,7 +167,7 @@ impl Store for InMemoryStore {
         record: InstanceRecord,
         event: Option<CartonEvent>,
     ) -> Result<Option<StoredEvent>, StoreError> {
-        let id = record.0.id.as_str().to_string();
+        let id = record.id.as_str().to_string();
         let mut guard_map = self
             .instances
             .write()
@@ -176,10 +175,17 @@ impl Store for InMemoryStore {
         use std::collections::hash_map::Entry;
         match guard_map.entry(id) {
             Entry::Occupied(mut slot) => {
-                if !Self::guard_allows(guard, &slot.get().0.status) {
+                if !Self::guard_allows(guard, &slot.get().status) {
                     return Err(StoreError::Conflict(
                         "instance lifecycle guard rejected update".into(),
                     ));
+                }
+                let prev_vcpu = slot.get().reserved_vcpu;
+                let prev_mem = slot.get().reserved_mem_mb;
+                let mut record = record;
+                if record.reserved_vcpu == 0 && record.reserved_mem_mb == 0 {
+                    record.reserved_vcpu = prev_vcpu;
+                    record.reserved_mem_mb = prev_mem;
                 }
                 slot.insert(record);
             }
@@ -203,12 +209,12 @@ impl Store for InMemoryStore {
             .write()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         let rec = guard_map.get_mut(&id).ok_or(StoreError::NotFound)?;
-        if rec.0.status != InstanceStatus::Ready {
+        if rec.status != InstanceStatus::Ready {
             return Err(StoreError::Conflict(
                 "live patch requires ready status".into(),
             ));
         }
-        rec.0.live = patch.live;
+        rec.live = patch.live;
         let out = rec.clone();
         drop(guard_map);
         if patch.live {
@@ -229,15 +235,28 @@ impl Store for InMemoryStore {
             .instances
             .write()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let mut node_guard = self
+            .nodes
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
         let Some(rec) = guard_map.get_mut(&key) else {
             return Err(StoreError::NotFound);
         };
-        if rec.0.status == InstanceStatus::Stopped {
+        if rec.status == InstanceStatus::Stopped {
             return Ok(None);
         }
-        rec.0.status = InstanceStatus::Stopped;
-        rec.0.live = false;
+        let node_id = rec
+            .node_id
+            .clone()
+            .unwrap_or_else(|| "process-local".into());
+        let (vcpu, mem) = (rec.reserved_vcpu, rec.reserved_mem_mb);
+        release_on_node(&mut node_guard, &node_id, vcpu, mem);
+        rec.reserved_vcpu = 0;
+        rec.reserved_mem_mb = 0;
+        rec.status = InstanceStatus::Stopped;
+        rec.live = false;
         let out = rec.clone();
+        drop(node_guard);
         drop(guard_map);
         if let Some(e) = event {
             self.append_event_inner(e)?;
@@ -262,20 +281,20 @@ impl Store for InMemoryStore {
         let Some(rec) = guard_map.get_mut(&key) else {
             return Err(StoreError::NotFound);
         };
-        if rec.0.labels.get(INSTANCE_DELETED_LABEL) == Some(&"true".into()) {
+        if rec.labels.get(INSTANCE_DELETED_LABEL) == Some(&"true".into()) {
             return Ok(());
         }
         let node_id = rec
-            .0
             .node_id
             .clone()
             .unwrap_or_else(|| "process-local".into());
-        let labels = rec.0.labels.clone();
-        release_from_labels(&mut node_guard, &node_id, &labels);
-        rec.0.status = InstanceStatus::Stopped;
-        rec.0.live = false;
-        rec.0
-            .labels
+        let (vcpu, mem) = (rec.reserved_vcpu, rec.reserved_mem_mb);
+        release_on_node(&mut node_guard, &node_id, vcpu, mem);
+        rec.reserved_vcpu = 0;
+        rec.reserved_mem_mb = 0;
+        rec.status = InstanceStatus::Stopped;
+        rec.live = false;
+        rec.labels
             .insert(INSTANCE_DELETED_LABEL.into(), "true".into());
         drop(guard_map);
         drop(node_guard);
@@ -284,7 +303,7 @@ impl Store for InMemoryStore {
     }
 
     async fn update_instance(&self, record: InstanceRecord) -> Result<(), StoreError> {
-        let id = record.0.id.as_str().to_string();
+        let id = record.id.as_str().to_string();
         let mut guard = self
             .instances
             .write()
@@ -358,9 +377,12 @@ impl Store for InMemoryStore {
             reserve_on_node(node, vcpu_need, mem_need)?;
         }
 
-        instance.0.node_id = Some(node_id.clone());
-        stamp_placement_labels(&mut instance, vcpu_need, mem_need);
-        inst_guard.insert(instance.0.id.as_str().to_string(), instance);
+        instance.node_id = Some(node_id.clone());
+        if node_id != "process-local" {
+            instance.reserved_vcpu = vcpu_need;
+            instance.reserved_mem_mb = mem_need;
+        }
+        inst_guard.insert(instance.id.as_str().to_string(), instance);
         Ok(node_id)
     }
 
@@ -377,18 +399,21 @@ impl Store for InMemoryStore {
         let Some(rec) = inst_guard.get_mut(&key) else {
             return Err(StoreError::NotFound);
         };
-        if !rec.0.labels.contains_key(crate::PLACEMENT_VCPU_LABEL) {
+        if rec.reserved_vcpu == 0 && rec.reserved_mem_mb == 0 {
             return Ok(());
         }
         let node_id = rec
-            .0
             .node_id
             .clone()
             .unwrap_or_else(|| "process-local".into());
-        let labels = rec.0.labels.clone();
-        release_from_labels(&mut node_guard, &node_id, &labels);
-        rec.0.labels.remove(crate::PLACEMENT_VCPU_LABEL);
-        rec.0.labels.remove(crate::PLACEMENT_MEM_MB_LABEL);
+        release_on_node(
+            &mut node_guard,
+            &node_id,
+            rec.reserved_vcpu,
+            rec.reserved_mem_mb,
+        );
+        rec.reserved_vcpu = 0;
+        rec.reserved_mem_mb = 0;
         Ok(())
     }
 
@@ -447,6 +472,8 @@ impl Store for InMemoryStore {
                 existing.kvm = node.kvm;
                 existing.vcpu_free = node.vcpu_free;
                 existing.mem_mb_free = node.mem_mb_free;
+                existing.vcpu_reserved = node.vcpu_reserved;
+                existing.mem_mb_reserved = node.mem_mb_reserved;
                 existing.instances_running = node.instances_running;
                 existing.schedulable = node.schedulable;
                 existing.last_seen = node.last_seen;

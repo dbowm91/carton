@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use carton_config::NodeConfig;
@@ -17,6 +18,7 @@ pub trait NodeCommandHandler: Send + Sync {
 pub struct NodeAgent {
     cfg: NodeConfig,
     providers: Arc<ProviderRegistry>,
+    instances_running: Arc<AtomicU32>,
 }
 
 pub struct NodeAgentHandle {
@@ -25,7 +27,11 @@ pub struct NodeAgentHandle {
 
 impl NodeAgent {
     pub fn new(cfg: NodeConfig, providers: Arc<ProviderRegistry>) -> Self {
-        Self { cfg, providers }
+        Self {
+            cfg,
+            providers,
+            instances_running: Arc::new(AtomicU32::new(0)),
+        }
     }
 
     pub fn spawn_connect_loop(
@@ -63,6 +69,7 @@ impl NodeAgent {
             boot: None,
         };
         let (_, endpoints) = provider.create(ctx).await.map_err(|e| e.to_string())?;
+        self.instances_running.fetch_add(1, Ordering::Relaxed);
         Ok(StartInstanceResult { endpoints })
     }
 }
@@ -75,7 +82,7 @@ impl NodeCommandHandler for NodeAgent {
             kvm: kvm_available(),
             vcpu_free,
             mem_mb_free,
-            instances_running: 0,
+            instances_running: self.instances_running.load(Ordering::Relaxed),
         }
     }
 

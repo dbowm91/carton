@@ -154,6 +154,154 @@ async fn concurrent_create_reserves_capacity_once() {
     assert_eq!(node.mem_mb_reserved, 2048);
 }
 
+#[tokio::test]
+async fn create_delete_releases_node_capacity() {
+    let store: SharedStore = Arc::new(InMemoryStore::default());
+    store
+        .upsert_node(NodeRecord {
+            host_id: "worker-1".into(),
+            kvm: true,
+            vcpu_free: 8,
+            mem_mb_free: 8192,
+            vcpu_reserved: 0,
+            mem_mb_reserved: 0,
+            instances_running: 0,
+            schedulable: true,
+            last_seen: Utc::now(),
+            token_hash: None,
+        })
+        .await
+        .expect("upsert node");
+    let (_dir, state) = test_state(store.clone(), 20);
+    let (tx, _rx) = tokio::sync::mpsc::channel::<HubOutbound>(4);
+    state.nodes.register("worker-1".into(), tx).await;
+
+    let app = build_router(state);
+    let body = serde_json::json!({
+        "name": "demo",
+        "tenant": "agent-1",
+        "artifact_id": "art_x",
+        "provider": { "type": "process-local" },
+        "resources": { "vcpu": 2, "memory_mb": 1024 }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/instances")
+        .header("authorization", "Bearer test-key")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let id = json["id"].as_str().unwrap();
+
+    let node = store.get_node("worker-1").await.unwrap();
+    assert_eq!(node.vcpu_reserved, 2);
+
+    let del = Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/instances/{id}"))
+        .header("authorization", "Bearer test-key")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(del).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let node = store.get_node("worker-1").await.unwrap();
+    assert_eq!(node.vcpu_reserved, 0);
+    assert_eq!(node.mem_mb_reserved, 0);
+}
+
+#[tokio::test]
+async fn create_stop_releases_node_capacity() {
+    let store: SharedStore = Arc::new(InMemoryStore::default());
+    store
+        .upsert_node(NodeRecord {
+            host_id: "worker-1".into(),
+            kvm: true,
+            vcpu_free: 8,
+            mem_mb_free: 8192,
+            vcpu_reserved: 0,
+            mem_mb_reserved: 0,
+            instances_running: 0,
+            schedulable: true,
+            last_seen: Utc::now(),
+            token_hash: None,
+        })
+        .await
+        .expect("upsert node");
+    let (_dir, state) = test_state(store.clone(), 20);
+    let (tx, _rx) = tokio::sync::mpsc::channel::<HubOutbound>(4);
+    state.nodes.register("worker-1".into(), tx).await;
+
+    let app = build_router(state);
+    let body = serde_json::json!({
+        "name": "demo",
+        "tenant": "agent-1",
+        "artifact_id": "art_x",
+        "provider": { "type": "process-local" },
+        "resources": { "vcpu": 2, "memory_mb": 1024 }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/instances")
+        .header("authorization", "Bearer test-key")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let id = json["id"].as_str().unwrap();
+
+    let stop = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/instances/{id}/stop"))
+        .header("authorization", "Bearer test-key")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(stop).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    let node = store.get_node("worker-1").await.unwrap();
+    assert_eq!(node.vcpu_reserved, 0);
+    assert_eq!(node.mem_mb_reserved, 0);
+}
+
+#[tokio::test]
+async fn concurrent_tenant_limit_allows_at_most_one() {
+    let store: SharedStore = Arc::new(InMemoryStore::default());
+    let (_dir, state) = test_state(store, 1);
+    let app = build_router(state);
+
+    let payload = serde_json::json!({
+        "name": "race",
+        "tenant": "limited",
+        "artifact_id": "art_x",
+        "provider": { "type": "process-local" }
+    });
+    let body = payload.to_string();
+    let statuses = tokio::join!(
+        post_instance(app.clone(), body.clone()),
+        post_instance(app.clone(), body.clone()),
+        post_instance(app.clone(), body.clone()),
+        post_instance(app, body),
+    );
+    let ok = [statuses.0, statuses.1, statuses.2, statuses.3]
+        .iter()
+        .filter(|s| **s == StatusCode::OK)
+        .count();
+    let forbidden = [statuses.0, statuses.1, statuses.2, statuses.3]
+        .iter()
+        .filter(|s| **s == StatusCode::FORBIDDEN)
+        .count();
+    assert_eq!(ok, 1);
+    assert_eq!(forbidden, 3);
+}
+
 async fn post_instance(app: axum::Router, body: String) -> StatusCode {
     let req = Request::builder()
         .method("POST")

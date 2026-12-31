@@ -74,7 +74,7 @@ async fn wait_live(store: &SharedStore, id: &str) -> bool {
     while tokio::time::Instant::now() < deadline {
         let instance_id = InstanceId::parse(id).expect("instance id");
         if let Ok(rec) = store.get_instance(&instance_id).await {
-            if rec.0.live {
+            if rec.live {
                 return true;
             }
         }
@@ -297,7 +297,7 @@ async fn binder_fails_closed_when_data_plane_not_applied() {
 
     let instance_id = InstanceId::parse(&id).unwrap();
     let rec = store.get_instance(&instance_id).await.unwrap();
-    assert!(!rec.0.live);
+    assert!(!rec.live);
 
     server.abort();
 }
@@ -323,7 +323,7 @@ async fn binder_delete_removes_synvoid_site_and_clears_live() {
 
     let id = InstanceId::new_random();
     store
-        .insert_instance(carton_store::InstanceRecord(
+        .insert_instance(carton_store::InstanceRecord::new(
             carton_wire::InstanceResponse {
                 id: id.clone(),
                 tenant: "agent-1".into(),
@@ -361,7 +361,7 @@ async fn binder_delete_removes_synvoid_site_and_clears_live() {
         .expect("delete bind");
 
     let rec = store.get_instance(&id).await.unwrap();
-    assert!(!rec.0.live);
+    assert!(!rec.live);
 
     server.abort();
     synvoid.verify().await;
@@ -485,7 +485,7 @@ async fn binder_synvoid_upsert_error_reports_apply_failed() {
     .await;
 
     let instance_id = InstanceId::parse(id).unwrap();
-    assert!(!store.get_instance(&instance_id).await.unwrap().0.live);
+    assert!(!store.get_instance(&instance_id).await.unwrap().live);
     server.abort();
 }
 
@@ -560,7 +560,7 @@ async fn fleet_rehash_failure_prevents_live() {
     .await;
 
     let instance_id = InstanceId::parse(&id).unwrap();
-    assert!(!store.get_instance(&instance_id).await.unwrap().0.live);
+    assert!(!store.get_instance(&instance_id).await.unwrap().live);
     server.abort();
 }
 
@@ -591,7 +591,7 @@ async fn synvoid_http_timeout_fails_bind_via_sse() {
     run_sse_bind(cfg, runtime, carton, Duration::from_secs(3), 1).await;
 
     let instance_id = InstanceId::parse(&id).unwrap();
-    assert!(!store.get_instance(&instance_id).await.unwrap().0.live);
+    assert!(!store.get_instance(&instance_id).await.unwrap().live);
     server.abort();
 }
 
@@ -642,7 +642,7 @@ async fn rollback_deletes_site_after_upstream_check_fails() {
     run_sse_bind(cfg, runtime, carton, Duration::from_secs(3), 1).await;
 
     let instance_id = InstanceId::parse(&id).unwrap();
-    assert!(!store.get_instance(&instance_id).await.unwrap().0.live);
+    assert!(!store.get_instance(&instance_id).await.unwrap().live);
     server.abort();
     synvoid.verify().await;
 }
@@ -699,7 +699,7 @@ async fn rollback_restores_prior_config_after_upstream_check_fails() {
     run_sse_bind(cfg, runtime, carton, Duration::from_secs(3), 1).await;
 
     let instance_id = InstanceId::parse(&id).unwrap();
-    assert!(!store.get_instance(&instance_id).await.unwrap().0.live);
+    assert!(!store.get_instance(&instance_id).await.unwrap().live);
     server.abort();
     synvoid.verify().await;
 }
@@ -740,7 +740,7 @@ async fn rollback_after_live_patch_denied_via_sse() {
     run_sse_bind(cfg, runtime, carton, Duration::from_secs(3), 1).await;
 
     let instance_id = InstanceId::parse(&id).unwrap();
-    assert!(!store.get_instance(&instance_id).await.unwrap().0.live);
+    assert!(!store.get_instance(&instance_id).await.unwrap().live);
     server.abort();
     synvoid.verify().await;
 }
@@ -798,7 +798,7 @@ async fn multi_pop_partial_success_rolls_back_successful_pop() {
     run_sse_bind(cfg, runtime, carton, Duration::from_secs(3), 1).await;
 
     let instance_id = InstanceId::parse(&id).unwrap();
-    assert!(!store.get_instance(&instance_id).await.unwrap().0.live);
+    assert!(!store.get_instance(&instance_id).await.unwrap().live);
     server.abort();
     pop_a.verify().await;
     pop_b.verify().await;

@@ -323,9 +323,14 @@ pub(crate) async fn run_node_watchdog(state: ControllerState) {
         tokio::time::sleep(interval).await;
         let max_idle = Duration::from_secs(state.node_ws.node_heartbeat_timeout_secs);
         let stale = state.nodes.sweep_stale(max_idle).await;
-        for host_id in stale {
-            state.nodes.disconnect_host(&host_id).await;
-            let _ = mark_offline(&state, &host_id).await;
+        for (host_id, session_id) in stale {
+            state
+                .nodes
+                .disconnect_if_session(&host_id, session_id)
+                .await;
+            if !state.nodes.is_connected(&host_id).await {
+                let _ = mark_offline(&state, &host_id).await;
+            }
         }
     }
 }

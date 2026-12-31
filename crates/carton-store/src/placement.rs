@@ -4,7 +4,6 @@ use carton_scheduler::{place_instance, PlacementError, SchedulerNode};
 use carton_wire::{CreateInstanceRequest, InstanceStatus};
 
 use crate::traits::{InstanceRecord, NodeRecord, StoreError, INSTANCE_DELETED_LABEL};
-use crate::{PLACEMENT_MEM_MB_LABEL, PLACEMENT_VCPU_LABEL};
 
 pub(crate) fn active_tenant_instance_count(
     instances: impl Iterator<Item = InstanceRecord>,
@@ -12,9 +11,9 @@ pub(crate) fn active_tenant_instance_count(
 ) -> u32 {
     instances
         .filter(|r| {
-            r.0.tenant == tenant
-                && r.0.labels.get(INSTANCE_DELETED_LABEL) != Some(&"true".into())
-                && !matches!(r.0.status, InstanceStatus::Failed | InstanceStatus::Stopped)
+            r.tenant == tenant
+                && r.labels.get(INSTANCE_DELETED_LABEL) != Some(&"true".into())
+                && !matches!(r.status, InstanceStatus::Failed | InstanceStatus::Stopped)
         })
         .count() as u32
 }
@@ -81,40 +80,18 @@ pub(crate) fn reserve_on_node(
     Ok(())
 }
 
-pub(crate) fn stamp_placement_labels(instance: &mut InstanceRecord, vcpu: u32, mem_mb: u32) {
-    instance
-        .0
-        .labels
-        .insert(PLACEMENT_VCPU_LABEL.into(), vcpu.to_string());
-    instance
-        .0
-        .labels
-        .insert(PLACEMENT_MEM_MB_LABEL.into(), mem_mb.to_string());
-}
-
-pub(crate) fn release_from_labels(
+pub(crate) fn release_on_node(
     nodes: &mut std::collections::HashMap<String, NodeRecord>,
     node_id: &str,
-    labels: &std::collections::BTreeMap<String, String>,
+    vcpu: u32,
+    mem_mb: u32,
 ) {
-    if node_id == "process-local" {
+    if node_id == "process-local" || (vcpu == 0 && mem_mb == 0) {
         return;
     }
-    let Some(vcpu_s) = labels.get(PLACEMENT_VCPU_LABEL) else {
-        return;
-    };
-    let Some(mem_s) = labels.get(PLACEMENT_MEM_MB_LABEL) else {
-        return;
-    };
-    let Ok(vcpu) = vcpu_s.parse::<u32>() else {
-        return;
-    };
-    let Ok(mem) = mem_s.parse::<u32>() else {
-        return;
-    };
     if let Some(node) = nodes.get_mut(node_id) {
         node.vcpu_reserved = node.vcpu_reserved.saturating_sub(vcpu);
-        node.mem_mb_reserved = node.mem_mb_reserved.saturating_sub(mem);
+        node.mem_mb_reserved = node.mem_mb_reserved.saturating_sub(mem_mb);
         node.instances_running = node.instances_running.saturating_sub(1);
     }
 }

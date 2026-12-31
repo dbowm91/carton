@@ -25,7 +25,42 @@ pub enum StoreError {
 pub struct ArtifactRecord(pub ArtifactResponse);
 
 #[derive(Debug, Clone)]
-pub struct InstanceRecord(pub InstanceResponse);
+pub struct InstanceRecord {
+    pub response: InstanceResponse,
+    /// vCPU reserved on `response.node_id` at placement (not exposed in API).
+    pub reserved_vcpu: u32,
+    pub reserved_mem_mb: u32,
+}
+
+impl InstanceRecord {
+    pub fn new(response: InstanceResponse) -> Self {
+        Self {
+            response,
+            reserved_vcpu: 0,
+            reserved_mem_mb: 0,
+        }
+    }
+}
+
+impl From<InstanceResponse> for InstanceRecord {
+    fn from(response: InstanceResponse) -> Self {
+        Self::new(response)
+    }
+}
+
+impl std::ops::Deref for InstanceRecord {
+    type Target = InstanceResponse;
+
+    fn deref(&self) -> &Self::Target {
+        &self.response
+    }
+}
+
+impl std::ops::DerefMut for InstanceRecord {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.response
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RunRecord(pub RunResponse);

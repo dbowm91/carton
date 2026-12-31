@@ -114,17 +114,32 @@ impl NodeHub {
         self.inner.read().await.keys().cloned().collect()
     }
 
-    pub async fn sweep_stale(&self, max_idle: Duration) -> Vec<String> {
+    pub async fn sweep_stale(&self, max_idle: Duration) -> Vec<(String, u64)> {
         let now = Instant::now();
-        let stale: Vec<String> = self
-            .inner
+        self.inner
             .read()
             .await
             .iter()
             .filter(|(_, s)| now.duration_since(s.last_activity) > max_idle)
-            .map(|(h, _)| h.clone())
-            .collect();
-        stale
+            .map(|(h, s)| (h.clone(), s.session_id))
+            .collect()
+    }
+
+    pub async fn disconnect_if_session(&self, host_id: &str, session_id: u64) {
+        let tx = {
+            let mut guard = self.inner.write().await;
+            if guard
+                .get(host_id)
+                .is_some_and(|s| s.session_id == session_id)
+            {
+                guard.remove(host_id).map(|s| s.tx)
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(HubOutbound::Close).await;
+        }
     }
 
     pub async fn send(&self, host_id: &str, msg: &NodeMessage) -> Result<(), String> {
