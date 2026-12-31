@@ -195,7 +195,7 @@ mod tests {
         tokio::fs::write(&src, vec![0u8; 16]).await.unwrap();
         let digest = {
             let mut h = Sha256::new();
-            h.update(&vec![0u8; 16]);
+            h.update([0u8; 16]);
             format!("sha256:{}", hex::encode(h.finalize()))
         };
         let err = store.put_file_verified(&digest, &src).await.unwrap_err();
