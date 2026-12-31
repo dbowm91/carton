@@ -82,7 +82,7 @@ fn run_cmd(bin: &str, args: &[&str]) -> Result<(), NetError> {
 
 pub fn static_ip_boot_arg(guest: Ipv4Addr, gateway: Ipv4Addr) -> String {
     format!(
-        "console=ttyS0 reboot=k panic=1 pci=off ip={}::{}:255.255.255.0::eth0:off",
+        "console=ttyS0 reboot=k panic=1 pci=off rw ip={}::{}:255.255.255.0::eth0:off",
         guest, gateway
     )
 }
