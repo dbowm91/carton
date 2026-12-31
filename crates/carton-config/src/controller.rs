@@ -8,6 +8,8 @@ pub struct ControllerConfig {
     #[serde(default)]
     pub server: ServerSection,
     #[serde(default)]
+    pub node_ws: NodeWsSection,
+    #[serde(default)]
     pub store: StoreSection,
     #[serde(default)]
     pub events: EventsSection,
@@ -60,6 +62,18 @@ pub struct SchedulerSection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeWsSection {
+    #[serde(default = "default_max_unauthenticated_ws")]
+    pub max_unauthenticated: usize,
+    #[serde(default = "default_register_timeout")]
+    pub register_timeout_secs: u64,
+    #[serde(default = "default_max_ws_message")]
+    pub max_message_bytes: usize,
+    #[serde(default = "default_heartbeat_timeout")]
+    pub node_heartbeat_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventsSection {
     /// Drop oldest outbox rows when age exceeds this many hours.
     #[serde(default = "default_retention_hours")]
@@ -67,6 +81,17 @@ pub struct EventsSection {
     /// Drop oldest rows when the outbox exceeds this count.
     #[serde(default = "default_retention_max")]
     pub retention_max: usize,
+}
+
+impl Default for NodeWsSection {
+    fn default() -> Self {
+        Self {
+            max_unauthenticated: default_max_unauthenticated_ws(),
+            register_timeout_secs: default_register_timeout(),
+            max_message_bytes: default_max_ws_message(),
+            node_heartbeat_timeout_secs: default_heartbeat_timeout(),
+        }
+    }
 }
 
 impl Default for ServerSection {
@@ -160,4 +185,16 @@ fn default_max_instances() -> u32 {
 }
 fn default_overlay() -> String {
     "10.42.0.0/16".to_string()
+}
+fn default_max_unauthenticated_ws() -> usize {
+    64
+}
+fn default_register_timeout() -> u64 {
+    15
+}
+fn default_max_ws_message() -> usize {
+    65_536
+}
+fn default_heartbeat_timeout() -> u64 {
+    120
 }

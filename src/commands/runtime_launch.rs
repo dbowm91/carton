@@ -30,6 +30,12 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
     let cfg = load_controller_toml(&bytes)?;
 
     let api_key = match std::env::var(&cfg.server.api_key_env) {
+        Ok(k) if k.is_empty() => {
+            return Err(AppError::Config(format!(
+                "env {} must not be empty",
+                cfg.server.api_key_env
+            )));
+        }
         Ok(k) => k,
         Err(_) if cfg.server.allow_dev_api_key_fallback => "dev-key".into(),
         Err(_) => {
@@ -64,7 +70,7 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
         build_default_registry(cfg.policy.allow_process_local, &runtime)
             .map_err(AppError::Config)?,
     );
-    let state = ControllerState::new(
+    let state = Arc::new(ControllerState::new(
         store,
         object_store,
         providers,
@@ -73,8 +79,10 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
         cfg.policy.allow_process_local,
         cfg.policy.untrusted_code_requires_microvm,
         runtime,
-    );
-    let app = build_router(state);
+        cfg.node_ws.clone(),
+    ));
+    state.spawn_background_tasks();
+    let app = build_router((*state).clone());
     controller::serve(app, &cfg.server.listen).await
 }
 

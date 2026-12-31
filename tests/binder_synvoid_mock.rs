@@ -7,7 +7,7 @@ use axum::http::{Request, StatusCode};
 use carton_binder::{
     run_sse_once, BinderLoopState, BinderRuntime, CartonControllerClient, SseSessionParams,
 };
-use carton_config::{BinderConfig, RuntimeSection};
+use carton_config::{BinderConfig, NodeWsSection, RuntimeSection};
 use carton_controller_api::{build_router, ControllerState, SharedObjectStorage};
 use carton_core::InstanceId;
 use carton_object_store::FileObjectStorage;
@@ -42,6 +42,7 @@ fn test_state(store: SharedStore) -> (TempDir, ControllerState) {
         true,
         true,
         RuntimeSection::default(),
+        NodeWsSection::default(),
     );
     (dir, state)
 }

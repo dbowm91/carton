@@ -10,6 +10,7 @@ async-stream = { workspace = true }
 carton-artifact = { workspace = true }
 carton-object-store = { workspace = true }
 carton-config = { workspace = true }
+carton-node-protocol = { workspace = true }
 carton-core = { workspace = true }
 carton-events = { workspace = true }
 chrono = { workspace = true }
@@ -29,3 +30,4 @@ utoipa = { workspace = true }
 subtle = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+uuid = { workspace = true }

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use carton_config::RuntimeSection;
+use carton_config::{NodeWsSection, RuntimeSection};
 use carton_controller_api::{build_router, ControllerState, SharedObjectStorage};
 use carton_object_store::FileObjectStorage;
 use carton_provider::ProviderRegistry;
@@ -33,6 +33,7 @@ fn test_state() -> (TempDir, ControllerState) {
         true,
         true,
         RuntimeSection::default(),
+        NodeWsSection::default(),
     );
     (dir, state)
 }
@@ -201,6 +202,7 @@ fn state_without_process_local() -> (TempDir, ControllerState) {
         false,
         true,
         RuntimeSection::default(),
+        NodeWsSection::default(),
     );
     (dir, state)
 }

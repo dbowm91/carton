@@ -2,8 +2,13 @@
 listen = "127.0.0.1:7443"
 api_key_env = "CARTON_CONTROLLER_KEY"
 binder_api_key_env = "CARTON_BINDER_KEY"
-# Dev labs only — `dev-key` fallback when env keys are unset.
-allow_dev_api_key_fallback = true
+allow_dev_api_key_fallback = false
+
+[node_ws]
+max_unauthenticated = 64
+register_timeout_secs = 15
+max_message_bytes = 65536
+node_heartbeat_timeout_secs = 120
 
 [store]
 backend = "postgres"

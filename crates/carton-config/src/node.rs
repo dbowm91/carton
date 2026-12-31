@@ -20,6 +20,9 @@ pub struct ControllerReachSection {
     pub url: String,
     #[serde(default = "default_node_token_env")]
     pub node_token_env: String,
+    /// Allow `ws://` to controller when URL is not loopback (dev only).
+    #[serde(default)]
+    pub allow_insecure_ws: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +73,7 @@ impl Default for ControllerReachSection {
         Self {
             url: default_controller_url(),
             node_token_env: default_node_token_env(),
+            allow_insecure_ws: false,
         }
     }
 }
