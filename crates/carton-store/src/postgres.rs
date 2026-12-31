@@ -23,6 +23,25 @@ use crate::traits::{
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
+/// One in-flight stop/delete (or similar) per instance; losers get [`StoreError::Conflict`].
+async fn try_instance_lifecycle_advisory(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    instance_id: &str,
+) -> Result<(), StoreError> {
+    let acquired: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtext('instance-lifecycle:' || $1::text))",
+    )
+    .bind(instance_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| StoreError::Internal(e.to_string()))?;
+    if acquired {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict("concurrent instance lifecycle".into()))
+    }
+}
+
 pub struct PostgresStore {
     pool: PgPool,
     event_tx: broadcast::Sender<StoredEvent>,
@@ -633,9 +652,10 @@ impl Store for PostgresStore {
             .begin()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let locked: Option<(Option<String>, i32, i32, String)> = sqlx::query_as(
+        try_instance_lifecycle_advisory(&mut tx, id.as_str()).await?;
+        let locked: Option<(Option<String>, i32, i32, String, JsonValue)> = sqlx::query_as(
             r#"
-            SELECT node_id, reserved_vcpu, reserved_mem_mb, status
+            SELECT node_id, reserved_vcpu, reserved_mem_mb, status, labels
             FROM instances WHERE id = $1 FOR UPDATE
             "#,
         )
@@ -643,9 +663,12 @@ impl Store for PostgresStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let Some((node_id, reserved_vcpu, reserved_mem_mb, status)) = locked else {
+        let Some((node_id, reserved_vcpu, reserved_mem_mb, status, labels)) = locked else {
             return Err(StoreError::NotFound);
         };
+        if labels.get(INSTANCE_DELETED_LABEL).and_then(|v| v.as_str()) == Some("true") {
+            return Err(StoreError::Conflict("instance deleted".into()));
+        }
         if status == "stopped" {
             tx.commit()
                 .await
@@ -748,16 +771,18 @@ impl Store for PostgresStore {
             .begin()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let row: Option<(Option<String>, i32, i32, JsonValue)> = sqlx::query_as(
+        try_instance_lifecycle_advisory(&mut tx, id.as_str()).await?;
+        let row: Option<(Option<String>, i32, i32, JsonValue, String)> = sqlx::query_as(
             r#"
-            SELECT node_id, reserved_vcpu, reserved_mem_mb, labels FROM instances WHERE id = $1 FOR UPDATE
+            SELECT node_id, reserved_vcpu, reserved_mem_mb, labels, status
+            FROM instances WHERE id = $1 FOR UPDATE
             "#,
         )
         .bind(id.as_str())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let Some((node_id, reserved_vcpu, reserved_mem_mb, labels)) = row else {
+        let Some((node_id, reserved_vcpu, reserved_mem_mb, labels, status)) = row else {
             return Err(StoreError::NotFound);
         };
         if labels.get(INSTANCE_DELETED_LABEL).and_then(|v| v.as_str()) == Some("true") {
@@ -766,8 +791,13 @@ impl Store for PostgresStore {
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
             return Ok(());
         }
+        const ACTIVE: &[&str] = &["pending", "scheduling", "starting", "ready", "failed"];
         let nid = node_id.unwrap_or_else(|| "process-local".into());
-        if nid != "process-local" && reserved_vcpu > 0 && reserved_mem_mb > 0 {
+        if ACTIVE.contains(&status.as_str())
+            && nid != "process-local"
+            && reserved_vcpu > 0
+            && reserved_mem_mb > 0
+        {
             sqlx::query(
                 r#"
                 UPDATE nodes SET

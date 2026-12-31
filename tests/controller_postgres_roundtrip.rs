@@ -620,13 +620,20 @@ async fn postgres_concurrent_stop_and_delete_release_capacity() {
     let node = store.get_node("pg-worker").await.unwrap();
     assert_eq!(node.vcpu_reserved, 2);
 
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
     let store_stop = store.clone();
     let store_del = store.clone();
     let id_stop = id.clone();
     let id_del = id.clone();
+    let b_stop = barrier.clone();
+    let b_del = barrier.clone();
     let (ra, rb) = tokio::join!(
-        async move { store_stop.stop_instance_row(&id_stop, None).await },
         async move {
+            b_stop.wait().await;
+            store_stop.stop_instance_row(&id_stop, None).await
+        },
+        async move {
+            b_del.wait().await;
             store_del
                 .delete_instance_row(
                     &id_del,
