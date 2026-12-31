@@ -7,6 +7,7 @@ use carton_node_protocol::{
 };
 use carton_provider::ProviderRegistry;
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -141,6 +142,7 @@ async fn connect_once(
 
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(30));
     heartbeat_tick.tick().await;
+    let (reply_tx, mut reply_rx) = mpsc::channel::<NodeMessage>(32);
 
     loop {
         tokio::select! {
@@ -155,19 +157,26 @@ async fn connect_once(
                 write.send(Message::Text(encode_message(&msg).map_err(|e| e.to_string())?.into()))
                     .await.map_err(|e| e.to_string())?;
             }
+            Some(reply) = reply_rx.recv() => {
+                write
+                    .send(Message::Text(
+                        encode_message(&reply).map_err(|e| e.to_string())?.into(),
+                    ))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             incoming = read.next() => {
                 let Some(incoming) = incoming else { break; };
                 let msg = incoming.map_err(|e| e.to_string())?;
                 if let Message::Text(text) = msg {
                     if let Ok(parsed) = parse_message(&text) {
-                        for reply in handler.handle_controller_message(parsed).await {
-                            write
-                                .send(Message::Text(
-                                    encode_message(&reply).map_err(|e| e.to_string())?.into(),
-                                ))
-                                .await
-                                .map_err(|e| e.to_string())?;
-                        }
+                        let handler = handler.clone();
+                        let reply_tx = reply_tx.clone();
+                        tokio::spawn(async move {
+                            for reply in handler.handle_controller_message(parsed).await {
+                                let _ = reply_tx.send(reply).await;
+                            }
+                        });
                     }
                 } else if matches!(msg, Message::Close(_)) {
                     break;

@@ -22,6 +22,7 @@ pub struct NodeAgent {
     providers: Arc<ProviderRegistry>,
     active_instances: Arc<RwLock<HashSet<String>>>,
     provider_jobs: Arc<RwLock<HashMap<String, (ProviderJobId, String)>>>,
+    seen_command_ids: Arc<RwLock<HashSet<String>>>,
 }
 
 pub struct NodeAgentHandle {
@@ -35,7 +36,13 @@ impl NodeAgent {
             providers,
             active_instances: Arc::new(RwLock::new(HashSet::new())),
             provider_jobs: Arc::new(RwLock::new(HashMap::new())),
+            seen_command_ids: Arc::new(RwLock::new(HashSet::new())),
         }
+    }
+
+    fn node_token(&self) -> Result<String, String> {
+        std::env::var(&self.cfg.controller.node_token_env)
+            .map_err(|_| format!("{} not set", self.cfg.controller.node_token_env))
     }
 
     pub fn spawn_connect_loop(
@@ -55,6 +62,25 @@ impl NodeAgent {
         &self,
         cmd: &StartInstanceCommand,
     ) -> Result<StartInstanceResult, String> {
+        if let Some((job_id, provider_type)) = self
+            .provider_jobs
+            .read()
+            .ok()
+            .and_then(|j| j.get(&cmd.instance_id).cloned())
+        {
+            let spec = ProviderRef {
+                provider_type,
+                preferences: serde_json::Value::Null,
+            };
+            if let Ok(provider) = self.providers.get_for_spec(&spec) {
+                if let Ok(endpoints) = provider.endpoints(&job_id).await {
+                    return Ok(StartInstanceResult { endpoints });
+                }
+            }
+            return Ok(StartInstanceResult { endpoints: vec![] });
+        }
+        let token = self.node_token()?;
+        let boot = crate::artifacts::resolve_boot_for_command(&self.cfg, &token, cmd).await?;
         let spec = ProviderRef {
             provider_type: cmd.provider_type.clone(),
             preferences: serde_json::Value::Null,
@@ -69,8 +95,8 @@ impl NodeAgent {
             instance_id: cmd.instance_id.clone(),
             provider: spec,
             expose_port: cmd.expose_port,
-            resources: Default::default(),
-            boot: None,
+            resources: cmd.resources.clone(),
+            boot,
         };
         let (job, endpoints) = provider.create(ctx).await.map_err(|e| e.to_string())?;
         if let Ok(mut jobs) = self.provider_jobs.write() {
@@ -122,6 +148,21 @@ impl NodeCommandHandler for NodeAgent {
         match msg {
             NodeMessage::StartInstance(cmd) => {
                 tracing::info!(instance_id = %cmd.instance_id, "start instance command");
+                if self
+                    .seen_command_ids
+                    .read()
+                    .ok()
+                    .is_some_and(|s| s.contains(&cmd.command_id))
+                {
+                    return vec![NodeMessage::CommandAck(CommandAck {
+                        command_id: cmd.command_id,
+                        ok: true,
+                        error: None,
+                    })];
+                }
+                if let Ok(mut seen) = self.seen_command_ids.write() {
+                    seen.insert(cmd.command_id.clone());
+                }
                 match self.start_instance(&cmd).await {
                     Ok(result) => {
                         if let Ok(mut guard) = self.active_instances.write() {

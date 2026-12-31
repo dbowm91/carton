@@ -436,7 +436,9 @@ name = "carton-node-agent"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "carton-artifact",
  "carton-config",
+ "carton-core",
  "carton-node-protocol",
  "carton-provider",
  "carton-provider-firecracker",
@@ -445,6 +447,7 @@ dependencies = [
  "fastrand",
  "futures-util",
  "libc",
+ "reqwest",
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.26.2",

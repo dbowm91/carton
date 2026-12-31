@@ -5,7 +5,9 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use carton_config::{NodeWsSection, RuntimeSection};
+use carton_controller_api::node::lifecycle::on_command_ack;
 use carton_controller_api::{build_router, ControllerState, HubOutbound, SharedObjectStorage};
+use carton_node_protocol::{parse_message, CommandAck, NodeMessage};
 use carton_object_store::FileObjectStorage;
 use carton_provider::ProviderRegistry;
 use carton_provider_process::ProcessLocalProvider;
@@ -14,7 +16,34 @@ use carton_wire::InstanceStatus;
 use chrono::Utc;
 use http_body_util::BodyExt;
 use tempfile::TempDir;
+use tokio::sync::mpsc;
 use tower::ServiceExt;
+
+async fn ack_dispatched_node_command(
+    state: &ControllerState,
+    host: &str,
+    rx: &mut mpsc::Receiver<HubOutbound>,
+) {
+    while let Some(HubOutbound::Text(t)) = rx.recv().await {
+        if let Ok(NodeMessage::StopInstance { command_id, .. })
+        | Ok(NodeMessage::DeleteInstance { command_id, .. }) = parse_message(&t)
+        {
+            on_command_ack(
+                state,
+                host,
+                &CommandAck {
+                    command_id,
+                    ok: true,
+                    error: None,
+                },
+            )
+            .await
+            .expect("ack apply");
+            return;
+        }
+    }
+    panic!("no stop/delete command on node hub");
+}
 
 fn test_state(store: SharedStore, max_per_tenant: u32) -> (TempDir, ControllerState) {
     let dir = TempDir::new().expect("tempdir");
@@ -175,10 +204,10 @@ async fn create_delete_releases_node_capacity() {
         .await
         .expect("upsert node");
     let (_dir, state) = test_state(store.clone(), 20);
-    let (tx, _rx) = tokio::sync::mpsc::channel::<HubOutbound>(4);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<HubOutbound>(4);
     state.nodes.register("worker-1".into(), tx).await;
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let body = serde_json::json!({
         "name": "demo",
         "tenant": "agent-1",
@@ -222,7 +251,8 @@ async fn create_delete_releases_node_capacity() {
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(del).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    ack_dispatched_node_command(&state, "worker-1", &mut rx).await;
 
     let node = store.get_node("worker-1").await.unwrap();
     assert_eq!(node.vcpu_reserved, 0);
@@ -248,10 +278,10 @@ async fn create_stop_releases_node_capacity() {
         .await
         .expect("upsert node");
     let (_dir, state) = test_state(store.clone(), 20);
-    let (tx, _rx) = tokio::sync::mpsc::channel::<HubOutbound>(4);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<HubOutbound>(4);
     state.nodes.register("worker-1".into(), tx).await;
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let body = serde_json::json!({
         "name": "demo",
         "tenant": "agent-1",
@@ -292,6 +322,7 @@ async fn create_stop_releases_node_capacity() {
         .unwrap();
     let resp = app.oneshot(stop).await.unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    ack_dispatched_node_command(&state, "worker-1", &mut rx).await;
 
     let node = store.get_node("worker-1").await.unwrap();
     assert_eq!(node.vcpu_reserved, 0);

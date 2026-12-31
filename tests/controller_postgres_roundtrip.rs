@@ -616,30 +616,33 @@ async fn postgres_concurrent_stop_and_delete_release_capacity() {
     let store = pg.store.clone();
     seed_pg_worker(&store).await;
 
-    let id_a = pg_place_ready(&store, 1, 512).await;
-    let id_b = pg_place_ready(&store, 1, 512).await;
+    let id = pg_place_ready(&store, 2, 1024).await;
     let node = store.get_node("pg-worker").await.unwrap();
     assert_eq!(node.vcpu_reserved, 2);
 
-    let store_a = store.clone();
-    let store_b = store.clone();
+    let store_stop = store.clone();
+    let store_del = store.clone();
+    let id_stop = id.clone();
+    let id_del = id.clone();
     let (ra, rb) = tokio::join!(
-        async move { store_a.stop_instance_row(&id_a, None).await.expect("stop") },
+        async move { store_stop.stop_instance_row(&id_stop, None).await },
         async move {
-            store_b
+            store_del
                 .delete_instance_row(
-                    &id_b,
+                    &id_del,
                     CartonEvent::InstanceDeleted {
-                        instance_id: id_b.clone(),
+                        instance_id: id_del.clone(),
                         labels: Default::default(),
                         at: Utc::now(),
                     },
                 )
                 .await
-                .expect("delete")
         }
     );
-    let _ = (ra, rb);
+    assert!(
+        ra.is_ok() ^ rb.is_ok(),
+        "exactly one of stop/delete should win"
+    );
 
     let node = store.get_node("pg-worker").await.unwrap();
     assert_eq!(node.vcpu_reserved, 0);

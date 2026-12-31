@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
+use tokio::sync::RwLock;
+
 use carton_config::{NodeWsSection, RuntimeSection};
 use carton_object_store::ObjectStorage;
 use carton_provider::ProviderRegistry;
 use carton_store::SharedStore;
 
-use crate::node::{run_node_watchdog, NodeHub};
+use crate::node::lifecycle::{run_starting_timeout_watchdog, StartingTracker};
+use crate::node::{lifecycle, run_node_watchdog, NodeCommandTracker, NodeHub};
 
 pub type SharedObjectStorage = Arc<dyn ObjectStorage>;
 
@@ -22,6 +25,8 @@ pub struct ControllerState {
     pub max_instances_per_tenant: u32,
     pub runtime: RuntimeSection,
     pub node_ws: NodeWsSection,
+    pub node_commands: Arc<NodeCommandTracker>,
+    pub instance_starting_since: StartingTracker,
 }
 
 impl ControllerState {
@@ -50,6 +55,8 @@ impl ControllerState {
             max_instances_per_tenant,
             runtime,
             node_ws,
+            node_commands: lifecycle::new_node_command_tracker(),
+            instance_starting_since: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -57,6 +64,10 @@ impl ControllerState {
         let watchdog = self.clone();
         tokio::spawn(async move {
             run_node_watchdog((*watchdog).clone()).await;
+        });
+        let starting = self.clone();
+        tokio::spawn(async move {
+            run_starting_timeout_watchdog((*starting).clone()).await;
         });
     }
 }

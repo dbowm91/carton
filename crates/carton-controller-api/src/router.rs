@@ -25,11 +25,14 @@ use tower_http::trace::TraceLayer;
 
 use crate::auth::verify_api_key;
 use crate::events::{events_sse, require_binder_auth};
-use crate::node::lifecycle::{
-    dispatch_delete_instance, dispatch_start_instance, dispatch_stop_instance,
-    instance_dispatched_to_node, node_id_dispatches_commands,
-};
 use crate::node::node_connect_ws;
+use crate::node::{
+    lifecycle::{
+        clear_starting, dispatch_delete_instance, dispatch_start_instance, dispatch_stop_instance,
+        instance_dispatched_to_node, mark_starting, new_command_id, node_id_dispatches_commands,
+    },
+    NodeInstanceIntent,
+};
 use crate::node_token::{generate_node_token, token_fingerprint, token_matches_enrolled};
 use crate::state::ControllerState;
 
@@ -343,13 +346,37 @@ async fn create_instance(
     let mut resp = pending;
     resp.node_id = Some(node_id.clone());
     if node_id_dispatches_commands(&node_id) {
+        resp.status = InstanceStatus::Starting;
+        if state
+            .store
+            .replace_instance_guarded(
+                InstanceWriteGuard::NotStopped,
+                InstanceRecord::new(resp.clone()),
+                None,
+            )
+            .await
+            .is_err()
+        {
+            let _ = state.store.release_instance_placement(&id).await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        mark_starting(&state.instance_starting_since, &id).await;
         match dispatch_start_instance(&state, &node_id, &id, &body).await {
-            Ok(()) => {
-                resp.status = InstanceStatus::Starting;
-            }
+            Ok(()) => return Ok(Json(resp)),
             Err(e) => {
                 tracing::warn!(%e, node_id = %node_id, "node start dispatch failed");
                 resp.status = InstanceStatus::Failed;
+                let _ = state
+                    .store
+                    .replace_instance_guarded(
+                        InstanceWriteGuard::NotStopped,
+                        InstanceRecord::new(resp.clone()),
+                        None,
+                    )
+                    .await;
+                let _ = state.store.release_instance_placement(&id).await;
+                clear_starting(&state.instance_starting_since, &id).await;
+                return Ok(Json(resp));
             }
         }
     } else if let Ok(provider) = state.providers.get_for_spec(&body.provider) {
@@ -459,13 +486,28 @@ async fn stop_instance(
         .get_instance(&id)
         .await
         .map_err(store_err_status)?;
-    if instance_dispatched_to_node(&rec) {
-        if let Some(node_id) = rec.node_id.as_ref() {
-            let _ = dispatch_stop_instance(&state, node_id, &id).await;
+    if instance_dispatched_to_node(&rec.response) {
+        let Some(node_id) = rec.response.node_id.as_ref() else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        let command_id = new_command_id();
+        if state.nodes.is_connected(node_id).await {
+            state
+                .node_commands
+                .register_dispatch(command_id.clone(), node_id, &id, NodeInstanceIntent::Stop)
+                .await;
+            dispatch_stop_instance(&state, node_id, &id, &command_id)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        } else {
+            state
+                .node_commands
+                .queue_for_offline_host(node_id, &id, NodeInstanceIntent::Stop, command_id)
+                .await;
         }
-    } else {
-        teardown_provider_job(&state, &rec).await;
+        return Ok(StatusCode::ACCEPTED);
     }
+    teardown_provider_job(&state, &rec.response).await;
     state
         .store
         .stop_instance_row(&id, None)
@@ -486,14 +528,29 @@ async fn delete_instance(
         .get_instance(&id)
         .await
         .map_err(store_err_status)?;
-    let labels = rec.labels.clone();
-    if instance_dispatched_to_node(&rec) {
-        if let Some(node_id) = rec.node_id.as_ref() {
-            let _ = dispatch_delete_instance(&state, node_id, &id).await;
+    let labels = rec.response.labels.clone();
+    if instance_dispatched_to_node(&rec.response) {
+        let Some(node_id) = rec.response.node_id.as_ref() else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        let command_id = new_command_id();
+        if state.nodes.is_connected(node_id).await {
+            state
+                .node_commands
+                .register_dispatch(command_id.clone(), node_id, &id, NodeInstanceIntent::Delete)
+                .await;
+            dispatch_delete_instance(&state, node_id, &id, &command_id)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        } else {
+            state
+                .node_commands
+                .queue_for_offline_host(node_id, &id, NodeInstanceIntent::Delete, command_id)
+                .await;
         }
-    } else {
-        teardown_provider_job(&state, &rec).await;
+        return Ok(StatusCode::ACCEPTED);
     }
+    teardown_provider_job(&state, &rec.response).await;
     state
         .store
         .delete_instance_row(

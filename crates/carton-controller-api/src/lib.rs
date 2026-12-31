@@ -1,6 +1,6 @@
 mod auth;
 mod events;
-mod node;
+pub mod node;
 mod node_token;
 mod router;
 mod state;

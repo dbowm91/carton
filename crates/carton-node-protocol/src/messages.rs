@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use carton_wire::Endpoint;
+use carton_wire::{Endpoint, InstanceResources};
 
 /// JSON envelope on the node ↔ controller WebSocket (`type` discriminator).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +53,12 @@ pub struct StartInstanceCommand {
     pub instance_id: String,
     pub provider_type: String,
     pub expose_port: u16,
+    /// Rootfs artifact id (`art_…`).
+    pub artifact_id: String,
+    #[serde(default)]
+    pub kernel_artifact_id: String,
+    #[serde(default)]
+    pub resources: InstanceResources,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -151,15 +151,30 @@ async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
             }
             NodeMessage::InstanceStatusReport(report) => {
                 state.nodes.touch(&host_id, session_id).await;
-                if let Err(e) =
-                    crate::node::lifecycle::apply_instance_status_report(&state, &report).await
-                {
-                    tracing::warn!(%e, instance_id = %report.instance_id, "status report apply failed");
-                }
+                let state_bg = state.clone();
+                let host_bg = host_id.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crate::node::lifecycle::apply_instance_status_report(
+                        &state_bg, &host_bg, &report,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%e, instance_id = %report.instance_id, "status report apply failed");
+                    }
+                });
             }
             NodeMessage::CommandAck(ack) => {
                 state.nodes.touch(&host_id, session_id).await;
-                tracing::debug!(command_id = %ack.command_id, ok = ack.ok, "node command ack");
+                let state_bg = state.clone();
+                let host_bg = host_id.clone();
+                let ack_bg = ack.clone();
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        crate::node::lifecycle::on_command_ack(&state_bg, &host_bg, &ack_bg).await
+                    {
+                        tracing::warn!(%e, command_id = %ack_bg.command_id, "command ack failed");
+                    }
+                });
             }
             other => {
                 let _ = send_json(
@@ -274,6 +289,7 @@ async fn handle_register(
         ok: false,
         error: Some(e),
     })?;
+    crate::node::lifecycle::replay_queued_node_intents(state, &reg.host_id).await;
     Ok((reg.host_id, session_id))
 }
 

@@ -131,18 +131,18 @@ impl NodeHub {
 
     /// Close `session_id` when it is still current; returns true when the store should mark offline.
     pub async fn evict_stale_session(&self, host_id: &str, session_id: u64) -> bool {
-        let tx = {
+        let close_tx = {
             let mut guard = self.inner.write().await;
             match guard.get(host_id) {
                 Some(s) if s.session_id == session_id => guard.remove(host_id).map(|s| s.tx),
                 Some(_) => return false,
-                None => return true,
+                None => return false,
             }
         };
-        if let Some(tx) = tx {
+        if let Some(tx) = close_tx {
             let _ = tx.send(HubOutbound::Close).await;
         }
-        !self.is_connected(host_id).await
+        true
     }
 
     pub async fn send(&self, host_id: &str, msg: &NodeMessage) -> Result<(), String> {
