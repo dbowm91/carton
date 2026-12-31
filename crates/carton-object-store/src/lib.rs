@@ -15,6 +15,8 @@ pub enum ObjectStoreError {
     DigestMismatch { expected: String, actual: String },
     #[error("invalid digest: {0}")]
     InvalidDigest(String),
+    #[error("ingest exceeds limit ({max_bytes} bytes)")]
+    TooLarge { max_bytes: u64 },
     #[error("{0}")]
     Io(String),
 }
@@ -32,7 +34,10 @@ pub trait ObjectStorage: Send + Sync {
         src: &Path,
     ) -> Result<(), ObjectStoreError>;
 
-    /// Absolute path to the stored blob (for controller HTTP streaming in v1).
+    /// Stream stored bytes (preferred for HTTP download).
+    async fn open_reader(&self, digest: &str) -> Result<tokio::fs::File, ObjectStoreError>;
+
+    /// Absolute path to the stored blob (filesystem backend only; phase-3 backends use streams).
     async fn blob_path(&self, digest: &str) -> Result<std::path::PathBuf, ObjectStoreError>;
 }
 

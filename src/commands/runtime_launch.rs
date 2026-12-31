@@ -29,7 +29,16 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
         std::fs::read(dir.join("controller.toml")).map_err(|e| AppError::Config(e.to_string()))?;
     let cfg = load_controller_toml(&bytes)?;
 
-    let api_key = std::env::var(&cfg.server.api_key_env).unwrap_or_else(|_| "dev-key".into());
+    let api_key = match std::env::var(&cfg.server.api_key_env) {
+        Ok(k) => k,
+        Err(_) if cfg.server.allow_dev_api_key_fallback => "dev-key".into(),
+        Err(_) => {
+            return Err(AppError::Config(format!(
+                "missing env {} (set server.allow_dev_api_key_fallback = true only for local dev)",
+                cfg.server.api_key_env
+            )));
+        }
+    };
     let binder_api_key =
         std::env::var(&cfg.server.binder_api_key_env).unwrap_or_else(|_| String::new());
     let retention = EventRetention {
@@ -45,8 +54,11 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
         runtime.overlay_cidr = cfg.scheduler.overlay_cidr.clone();
     }
     let object_store: SharedObjectStorage = Arc::new(
-        FileObjectStorage::open(&runtime.object_store_dir)
-            .map_err(|e| AppError::Config(e.to_string()))?,
+        FileObjectStorage::with_limits(
+            &runtime.object_store_dir,
+            runtime.object_store_max_ingest_bytes,
+        )
+        .map_err(|e| AppError::Config(e.to_string()))?,
     );
     let providers = Arc::new(
         build_default_registry(cfg.policy.allow_process_local, &runtime)

@@ -18,34 +18,37 @@ use carton_synvoid::http_client_with_request_timeout;
 use carton_wire::InstanceStatus;
 use http_body_util::BodyExt;
 use serde_json::json;
+use tempfile::TempDir;
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn test_object_store() -> SharedObjectStorage {
-    Arc::new(
-        FileObjectStorage::open(std::env::temp_dir().join("carton-binder-test-objects"))
-            .expect("object store"),
-    )
+fn test_object_store() -> (TempDir, SharedObjectStorage) {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Arc::new(FileObjectStorage::open(dir.path()).expect("object store"));
+    (dir, store)
 }
 
-fn test_state(store: SharedStore) -> ControllerState {
+fn test_state(store: SharedStore) -> (TempDir, ControllerState) {
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(ProcessLocalProvider));
-    ControllerState::new(
+    let (dir, object_store) = test_object_store();
+    let state = ControllerState::new(
         store,
-        test_object_store(),
+        object_store,
         Arc::new(registry),
         "test-api-key".into(),
         "test-binder-key".into(),
         true,
         true,
         RuntimeSection::default(),
-    )
+    );
+    (dir, state)
 }
 
 async fn start_controller(store: SharedStore) -> (String, tokio::task::JoinHandle<()>) {
-    let app = build_router(test_state(store));
+    let (_dir, state) = test_state(store);
+    let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     let base = format!("http://{addr}");
@@ -79,7 +82,8 @@ async fn wait_live(store: &SharedStore, id: &str) -> bool {
 }
 
 async fn create_instance_on(store: SharedStore, site_id: &str) -> String {
-    let app = build_router(test_state(store.clone()));
+    let (_dir, state) = test_state(store.clone());
+    let app = build_router(state);
     let body = json!({
         "name": "x",
         "tenant": "t1",
@@ -187,7 +191,8 @@ async fn binder_sets_live_via_real_sse_loop() {
 
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let app = build_router(test_state(store.clone()));
+    let (_dir, state) = test_state(store.clone());
+    let app = build_router(state);
     let body = json!({
         "name": "binder-mock",
         "tenant": "t1",
@@ -250,7 +255,8 @@ async fn binder_fails_closed_when_data_plane_not_applied() {
         CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key")
             .expect("carton client");
 
-    let app = build_router(test_state(store.clone()));
+    let (_dir, state) = test_state(store.clone());
+    let app = build_router(state);
     let body = json!({
         "name": "x",
         "tenant": "t1",
@@ -364,7 +370,8 @@ async fn sse_reconnect_honors_last_event_id() {
     let store: SharedStore = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
 
-    let app = build_router(test_state(store.clone()));
+    let (_dir, state) = test_state(store.clone());
+    let app = build_router(state);
     let body = json!({
         "name": "x",
         "tenant": "t1",
@@ -438,7 +445,8 @@ async fn binder_synvoid_upsert_error_reports_apply_failed() {
         CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key")
             .expect("carton client");
 
-    let app = build_router(test_state(store.clone()));
+    let (_dir, state) = test_state(store.clone());
+    let app = build_router(state);
     let body = json!({
         "name": "x",
         "tenant": "t1",
@@ -508,7 +516,8 @@ async fn fleet_rehash_failure_prevents_live() {
         CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key")
             .expect("carton client");
 
-    let app = build_router(test_state(store.clone()));
+    let (_dir, state) = test_state(store.clone());
+    let app = build_router(state);
     let body = json!({
         "name": "x",
         "tenant": "t1",

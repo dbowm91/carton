@@ -20,6 +20,7 @@ use carton_wire::{
     RegisterArtifactRequest, RunResponse, RunStatus, SessionResponse, SessionStatus,
 };
 use chrono::Utc;
+use tokio_util::io::ReaderStream;
 use tower_http::trace::TraceLayer;
 
 use crate::auth::verify_api_key;
@@ -79,6 +80,7 @@ async fn create_artifact(
         .and_then(|v| v.as_str())
         .map(std::path::Path::new)
     {
+        validate_import_file(&state, file)?;
         state
             .object_store
             .put_file_verified(&resp.digest, file)
@@ -106,20 +108,37 @@ async fn get_artifact_blob(
         .get_artifact(&id)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    let path = state
+    let file = state
         .object_store
-        .blob_path(&rec.0.digest)
+        .open_reader(&rec.0.digest)
         .await
         .map_err(object_store_status)?;
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut resp = Response::new(Body::from(bytes));
+    let stream = ReaderStream::new(file);
+    let mut resp = Response::new(Body::from_stream(stream));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-carton-digest"),
+        HeaderValue::from_str(&rec.0.digest).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
     Ok(resp)
+}
+
+fn validate_import_file(state: &ControllerState, file: &std::path::Path) -> Result<(), StatusCode> {
+    let meta = std::fs::metadata(file).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !meta.is_file() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let import_root = &state.runtime.artifact_import_dir;
+    std::fs::create_dir_all(import_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let root = std::fs::canonicalize(import_root).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let canon = std::fs::canonicalize(file).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !canon.starts_with(&root) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
 }
 
 fn object_store_status(err: ObjectStoreError) -> StatusCode {
@@ -128,6 +147,7 @@ fn object_store_status(err: ObjectStoreError) -> StatusCode {
         ObjectStoreError::DigestMismatch { .. } | ObjectStoreError::InvalidDigest(_) => {
             StatusCode::BAD_REQUEST
         }
+        ObjectStoreError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         ObjectStoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

@@ -11,6 +11,12 @@ pub struct RuntimeSection {
     /// Controller-local content-addressed blob store (phase-2 filesystem backend).
     #[serde(default = "default_object_store_dir")]
     pub object_store_dir: PathBuf,
+    /// Allowed directory for `source.file` artifact imports on the controller.
+    #[serde(default = "default_artifact_import_dir")]
+    pub artifact_import_dir: PathBuf,
+    /// Maximum bytes for a single artifact ingest (post staging path).
+    #[serde(default = "default_object_store_max_ingest_bytes")]
+    pub object_store_max_ingest_bytes: u64,
     #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
     #[serde(default = "default_bridge")]
@@ -36,6 +42,8 @@ impl Default for RuntimeSection {
         Self {
             artifact_cache_dir: default_artifact_cache(),
             object_store_dir: default_object_store_dir(),
+            artifact_import_dir: default_artifact_import_dir(),
+            object_store_max_ingest_bytes: default_object_store_max_ingest_bytes(),
             state_dir: default_state_dir(),
             bridge_name: default_bridge(),
             overlay_cidr: default_overlay(),
@@ -64,6 +72,8 @@ impl RuntimeSection {
         Self {
             artifact_cache_dir: PathBuf::from(&node.network.artifact_cache_dir),
             object_store_dir: default_object_store_dir(),
+            artifact_import_dir: default_artifact_import_dir(),
+            object_store_max_ingest_bytes: default_object_store_max_ingest_bytes(),
             state_dir: default_state_dir(),
             bridge_name: node.network.bridge_name.clone(),
             overlay_cidr: node.network.overlay_cidr.clone(),
@@ -82,6 +92,12 @@ fn default_artifact_cache() -> PathBuf {
 }
 fn default_object_store_dir() -> PathBuf {
     PathBuf::from("/var/lib/carton/object-store")
+}
+fn default_artifact_import_dir() -> PathBuf {
+    PathBuf::from("/var/lib/carton/import")
+}
+fn default_object_store_max_ingest_bytes() -> u64 {
+    5 * 1024 * 1024 * 1024
 }
 fn default_state_dir() -> PathBuf {
     PathBuf::from("/var/lib/carton/runtime")

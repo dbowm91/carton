@@ -27,6 +27,9 @@ pub struct ServerSection {
     pub api_key_env: String,
     #[serde(default = "default_binder_api_key_env")]
     pub binder_api_key_env: String,
+    /// When false, missing API key env is a startup error (no `dev-key` fallback).
+    #[serde(default)]
+    pub allow_dev_api_key_fallback: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +75,7 @@ impl Default for ServerSection {
             listen: default_listen(),
             api_key_env: default_api_key_env(),
             binder_api_key_env: default_binder_api_key_env(),
+            allow_dev_api_key_fallback: false,
         }
     }
 }
