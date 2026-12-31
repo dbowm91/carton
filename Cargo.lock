@@ -532,6 +532,7 @@ dependencies = [
  "carton-core",
  "carton-wire",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]

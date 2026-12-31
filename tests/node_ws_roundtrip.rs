@@ -25,6 +25,7 @@ fn test_state() -> (TempDir, ControllerState) {
         "binder-key".into(),
         true,
         true,
+        20,
         RuntimeSection::default(),
         NodeWsSection::default(),
     );

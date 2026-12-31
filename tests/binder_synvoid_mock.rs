@@ -41,6 +41,7 @@ fn test_state(store: SharedStore) -> (TempDir, ControllerState) {
         "test-binder-key".into(),
         true,
         true,
+        20,
         RuntimeSection::default(),
         NodeWsSection::default(),
     );

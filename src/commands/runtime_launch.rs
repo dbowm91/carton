@@ -78,6 +78,7 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
         binder_api_key,
         cfg.policy.allow_process_local,
         cfg.policy.untrusted_code_requires_microvm,
+        cfg.policy.max_instances_per_tenant,
         runtime,
         cfg.node_ws.clone(),
     ));
