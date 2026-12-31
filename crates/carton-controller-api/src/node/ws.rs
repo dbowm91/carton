@@ -151,11 +151,11 @@ async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
             }
             NodeMessage::InstanceStatusReport(report) => {
                 state.nodes.touch(&host_id, session_id).await;
-                tracing::info!(
-                    instance_id = %report.instance_id,
-                    status = %report.status,
-                    "node instance status report"
-                );
+                if let Err(e) =
+                    crate::node::lifecycle::apply_instance_status_report(&state, &report).await
+                {
+                    tracing::warn!(%e, instance_id = %report.instance_id, "status report apply failed");
+                }
             }
             NodeMessage::CommandAck(ack) => {
                 state.nodes.touch(&host_id, session_id).await;
@@ -324,11 +324,7 @@ pub(crate) async fn run_node_watchdog(state: ControllerState) {
         let max_idle = Duration::from_secs(state.node_ws.node_heartbeat_timeout_secs);
         let stale = state.nodes.sweep_stale(max_idle).await;
         for (host_id, session_id) in stale {
-            state
-                .nodes
-                .disconnect_if_session(&host_id, session_id)
-                .await;
-            if !state.nodes.is_connected(&host_id).await {
+            if state.nodes.evict_stale_session(&host_id, session_id).await {
                 let _ = mark_offline(&state, &host_id).await;
             }
         }

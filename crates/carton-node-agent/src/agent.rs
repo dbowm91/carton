@@ -1,25 +1,27 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use carton_config::NodeConfig;
-use carton_node_protocol::{NodeHeartbeat, NodeMessage, StartInstanceCommand, StartInstanceResult};
-use carton_provider::CreateContext;
-use carton_provider::ProviderRegistry;
+use carton_node_protocol::{
+    CommandAck, InstanceStatusReport, NodeHeartbeat, NodeMessage, StartInstanceCommand,
+    StartInstanceResult,
+};
+use carton_provider::{CreateContext, ProviderJobId, ProviderRegistry};
 use carton_wire::ProviderRef;
 use tokio::task::JoinHandle;
 
 #[async_trait::async_trait]
 pub trait NodeCommandHandler: Send + Sync {
     fn heartbeat_snapshot(&self, cfg: &NodeConfig) -> NodeHeartbeat;
-    async fn handle_controller_message(&self, msg: NodeMessage);
+    async fn handle_controller_message(&self, msg: NodeMessage) -> Vec<NodeMessage>;
 }
 
 #[derive(Clone)]
 pub struct NodeAgent {
     cfg: NodeConfig,
     providers: Arc<ProviderRegistry>,
-    /// Instance ids this node agent started successfully (heartbeat reports len).
     active_instances: Arc<RwLock<HashSet<String>>>,
+    provider_jobs: Arc<RwLock<HashMap<String, (ProviderJobId, String)>>>,
 }
 
 pub struct NodeAgentHandle {
@@ -32,6 +34,7 @@ impl NodeAgent {
             cfg,
             providers,
             active_instances: Arc::new(RwLock::new(HashSet::new())),
+            provider_jobs: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -48,9 +51,9 @@ impl NodeAgent {
         NodeAgentHandle { heartbeat: handle }
     }
 
-    pub async fn start_instance(
+    async fn start_instance(
         &self,
-        cmd: StartInstanceCommand,
+        cmd: &StartInstanceCommand,
     ) -> Result<StartInstanceResult, String> {
         let spec = ProviderRef {
             provider_type: cmd.provider_type.clone(),
@@ -69,8 +72,33 @@ impl NodeAgent {
             resources: Default::default(),
             boot: None,
         };
-        let (_, endpoints) = provider.create(ctx).await.map_err(|e| e.to_string())?;
+        let (job, endpoints) = provider.create(ctx).await.map_err(|e| e.to_string())?;
+        if let Ok(mut jobs) = self.provider_jobs.write() {
+            jobs.insert(cmd.instance_id.clone(), (job.id, cmd.provider_type.clone()));
+        }
         Ok(StartInstanceResult { endpoints })
+    }
+
+    async fn stop_or_delete(&self, instance_id: &str) -> Result<(), String> {
+        let removed = self
+            .provider_jobs
+            .write()
+            .ok()
+            .and_then(|mut jobs| jobs.remove(instance_id));
+        if let Ok(mut active) = self.active_instances.write() {
+            active.remove(instance_id);
+        }
+        let Some((job_id, provider_type)) = removed else {
+            return Ok(());
+        };
+        let spec = ProviderRef {
+            provider_type,
+            preferences: serde_json::Value::Null,
+        };
+        if let Ok(provider) = self.providers.get_for_spec(&spec) {
+            let _ = provider.delete(&job_id).await;
+        }
+        Ok(())
     }
 }
 
@@ -90,23 +118,66 @@ impl NodeCommandHandler for NodeAgent {
         }
     }
 
-    async fn handle_controller_message(&self, msg: NodeMessage) {
+    async fn handle_controller_message(&self, msg: NodeMessage) -> Vec<NodeMessage> {
         match msg {
             NodeMessage::StartInstance(cmd) => {
                 tracing::info!(instance_id = %cmd.instance_id, "start instance command");
-                if self.start_instance(cmd.clone()).await.is_ok() {
-                    if let Ok(mut guard) = self.active_instances.write() {
-                        guard.insert(cmd.instance_id);
+                match self.start_instance(&cmd).await {
+                    Ok(result) => {
+                        if let Ok(mut guard) = self.active_instances.write() {
+                            guard.insert(cmd.instance_id.clone());
+                        }
+                        vec![
+                            NodeMessage::InstanceStatusReport(InstanceStatusReport {
+                                instance_id: cmd.instance_id.clone(),
+                                status: "ready".into(),
+                                endpoints: result.endpoints,
+                                provider_job_id: self.provider_jobs.read().ok().and_then(|j| {
+                                    j.get(&cmd.instance_id).map(|(id, _)| id.0.clone())
+                                }),
+                                message: None,
+                            }),
+                            NodeMessage::CommandAck(CommandAck {
+                                command_id: cmd.command_id,
+                                ok: true,
+                                error: None,
+                            }),
+                        ]
+                    }
+                    Err(e) => {
+                        vec![
+                            NodeMessage::InstanceStatusReport(InstanceStatusReport {
+                                instance_id: cmd.instance_id.clone(),
+                                status: "failed".into(),
+                                endpoints: vec![],
+                                provider_job_id: None,
+                                message: Some(e.clone()),
+                            }),
+                            NodeMessage::CommandAck(CommandAck {
+                                command_id: cmd.command_id,
+                                ok: false,
+                                error: Some(e),
+                            }),
+                        ]
                     }
                 }
             }
-            NodeMessage::StopInstance { instance_id, .. }
-            | NodeMessage::DeleteInstance { instance_id, .. } => {
-                if let Ok(mut guard) = self.active_instances.write() {
-                    guard.remove(&instance_id);
-                }
+            NodeMessage::StopInstance {
+                instance_id,
+                command_id,
             }
-            _ => {}
+            | NodeMessage::DeleteInstance {
+                instance_id,
+                command_id,
+            } => {
+                let ok = self.stop_or_delete(&instance_id).await.is_ok();
+                vec![NodeMessage::CommandAck(CommandAck {
+                    command_id,
+                    ok,
+                    error: None,
+                })]
+            }
+            _ => vec![],
         }
     }
 }

@@ -160,7 +160,14 @@ async fn connect_once(
                 let msg = incoming.map_err(|e| e.to_string())?;
                 if let Message::Text(text) = msg {
                     if let Ok(parsed) = parse_message(&text) {
-                        handler.handle_controller_message(parsed).await;
+                        for reply in handler.handle_controller_message(parsed).await {
+                            write
+                                .send(Message::Text(
+                                    encode_message(&reply).map_err(|e| e.to_string())?.into(),
+                                ))
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
                     }
                 } else if matches!(msg, Message::Close(_)) {
                     break;

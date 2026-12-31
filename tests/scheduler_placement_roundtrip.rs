@@ -9,7 +9,8 @@ use carton_controller_api::{build_router, ControllerState, HubOutbound, SharedOb
 use carton_object_store::FileObjectStorage;
 use carton_provider::ProviderRegistry;
 use carton_provider_process::ProcessLocalProvider;
-use carton_store::{InMemoryStore, NodeRecord, SharedStore};
+use carton_store::{InMemoryStore, InstanceRecord, InstanceWriteGuard, NodeRecord, SharedStore};
+use carton_wire::InstanceStatus;
 use chrono::Utc;
 use http_body_util::BodyExt;
 use tempfile::TempDir;
@@ -77,6 +78,7 @@ async fn create_places_on_connected_schedulable_node() {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(json["node_id"], "worker-1");
+    assert_eq!(json["status"], "starting");
 }
 
 #[tokio::test]
@@ -196,9 +198,22 @@ async fn create_delete_releases_node_capacity() {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let id = json["id"].as_str().unwrap();
+    assert_eq!(json["status"], "starting");
 
     let node = store.get_node("worker-1").await.unwrap();
     assert_eq!(node.vcpu_reserved, 2);
+
+    let inst_id = carton_core::InstanceId::parse(id).unwrap();
+    let mut ready = store.get_instance(&inst_id).await.unwrap().response;
+    ready.status = InstanceStatus::Ready;
+    store
+        .replace_instance_guarded(
+            InstanceWriteGuard::NotStopped,
+            InstanceRecord::new(ready),
+            None,
+        )
+        .await
+        .unwrap();
 
     let del = Request::builder()
         .method("DELETE")
@@ -256,6 +271,18 @@ async fn create_stop_releases_node_capacity() {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let id = json["id"].as_str().unwrap();
+
+    let inst_id = carton_core::InstanceId::parse(id).unwrap();
+    let mut ready = store.get_instance(&inst_id).await.unwrap().response;
+    ready.status = InstanceStatus::Ready;
+    store
+        .replace_instance_guarded(
+            InstanceWriteGuard::NotStopped,
+            InstanceRecord::new(ready),
+            None,
+        )
+        .await
+        .unwrap();
 
     let stop = Request::builder()
         .method("POST")

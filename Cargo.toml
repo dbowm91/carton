@@ -183,6 +183,10 @@ name = "placement_capacity_release"
 path = "tests/placement_capacity_release.rs"
 
 [[test]]
+name = "node_lifecycle_dispatch"
+path = "tests/node_lifecycle_dispatch.rs"
+
+[[test]]
 name = "controller_postgres_roundtrip"
 path = "tests/controller_postgres_roundtrip.rs"
 

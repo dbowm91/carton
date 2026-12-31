@@ -1,4 +1,5 @@
 mod hub;
+pub(crate) mod lifecycle;
 mod ws;
 
 pub use hub::{HubOutbound, NodeHub};
