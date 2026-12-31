@@ -125,9 +125,22 @@ fn unix_json_put(
     stream.write_all(request.as_bytes())?;
     stream.write_all(payload)?;
 
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf)?;
-    let text = String::from_utf8_lossy(&buf);
+    let mut acc = Vec::with_capacity(256);
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = stream.read(&mut chunk).map_err(FcApiError::Io)?;
+        if n == 0 {
+            break;
+        }
+        acc.extend_from_slice(&chunk[..n]);
+        if acc.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if acc.len() > 16 * 1024 {
+            return Err(FcApiError::Http("response headers too large".into()));
+        }
+    }
+    let text = String::from_utf8_lossy(&acc);
     let status_line = text.lines().next().unwrap_or("");
     if !status_line.contains(" 204 ") && !status_line.contains(" 200 ") {
         return Err(FcApiError::Http(format!(
@@ -135,4 +148,32 @@ fn unix_json_put(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+    use tempfile::TempDir;
+
+    #[test]
+    fn unix_put_stops_after_response_headers() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("fc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let sock_path = sock.clone();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\nthis body is ignored",
+                )
+                .expect("write");
+        });
+        unix_json_put(&sock_path, "PUT", "/machine-config", b"{}").expect("put");
+    }
 }
