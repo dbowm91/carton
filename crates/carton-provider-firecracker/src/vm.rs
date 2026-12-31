@@ -43,6 +43,22 @@ pub fn jail_tree(runtime: &RuntimeSection, jail_id: &str) -> PathBuf {
     runtime.jailer_chroot_base.join("firecracker").join(jail_id)
 }
 
+/// Copy boot artifacts into the jailer chroot and return guest-visible paths.
+pub(crate) fn copy_jail_boot_artifacts(
+    runtime: &RuntimeSection,
+    jail_id: &str,
+    kernel: &Path,
+    rootfs: &Path,
+) -> Result<(PathBuf, PathBuf), VmError> {
+    let jail_root = jail_tree(runtime, jail_id).join("root");
+    std::fs::create_dir_all(&jail_root).map_err(|e| VmError::Spawn(e.to_string()))?;
+    let k_dst = jail_root.join("vmlinux");
+    let r_dst = jail_root.join("rootfs.ext4");
+    std::fs::copy(kernel, &k_dst).map_err(|e| VmError::Spawn(format!("jail kernel copy: {e}")))?;
+    std::fs::copy(rootfs, &r_dst).map_err(|e| VmError::Spawn(format!("jail rootfs copy: {e}")))?;
+    Ok((PathBuf::from("/vmlinux"), PathBuf::from("/rootfs.ext4")))
+}
+
 /// Revert partial host resources when `spawn_vm` fails after allocation.
 pub(crate) fn rollback_spawn(
     runtime: &RuntimeSection,
@@ -112,11 +128,17 @@ pub fn spawn_vm(
             ));
         }
 
+        let (kernel_arg, rootfs_arg) = if runtime.use_jailer {
+            copy_jail_boot_artifacts(runtime, &jail_id, kernel, rootfs)?
+        } else {
+            (kernel.to_path_buf(), rootfs.to_path_buf())
+        };
+
         let client = FirecrackerClient::new(&api_socket);
         client.configure_machine(vcpu, mem_mib)?;
         let boot_args = static_ip_boot_arg(guest_ip, gateway, prefix);
-        client.set_boot_source(kernel, &boot_args)?;
-        client.attach_rootfs(rootfs)?;
+        client.set_boot_source(&kernel_arg, &boot_args)?;
+        client.attach_rootfs(&rootfs_arg)?;
         let mac = net::guest_mac(vm_id);
         client.attach_tap(&tap, &mac)?;
         client.start()?;
@@ -216,6 +238,60 @@ mod tests {
     use super::*;
     use crate::ipam::IpPool;
     use tempfile::TempDir;
+
+    #[test]
+    fn copies_boot_artifacts_into_jailer_root() {
+        let dir = TempDir::new().unwrap();
+        let kernel = dir.path().join("vmlinux.host");
+        let rootfs = dir.path().join("rootfs.host");
+        std::fs::write(&kernel, b"kernel-bytes").unwrap();
+        std::fs::write(&rootfs, b"rootfs-bytes").unwrap();
+        let runtime = RuntimeSection {
+            jailer_chroot_base: dir.path().join("chroot"),
+            ..Default::default()
+        };
+        let (k_arg, r_arg) =
+            copy_jail_boot_artifacts(&runtime, "vmid42", &kernel, &rootfs).unwrap();
+        assert_eq!(k_arg, PathBuf::from("/vmlinux"));
+        assert_eq!(r_arg, PathBuf::from("/rootfs.ext4"));
+        let jail_root = jail_tree(&runtime, "vmid42").join("root");
+        assert_eq!(
+            std::fs::read(jail_root.join("vmlinux")).unwrap(),
+            b"kernel-bytes"
+        );
+        assert_eq!(
+            std::fs::read(jail_root.join("rootfs.ext4")).unwrap(),
+            b"rootfs-bytes"
+        );
+    }
+
+    #[test]
+    fn teardown_removes_jail_and_vm_dirs() {
+        let dir = TempDir::new().unwrap();
+        let leases = dir.path().join("leases.json");
+        let pool = IpPool::open("10.42.0.0/24", &leases).unwrap();
+        let ip = pool.allocate().unwrap();
+        let jail_id = "teardownvm";
+        let runtime = RuntimeSection {
+            state_dir: dir.path().join("state"),
+            jailer_chroot_base: dir.path().join("chroot"),
+            ..Default::default()
+        };
+        let jail = jail_tree(&runtime, jail_id);
+        std::fs::create_dir_all(jail.join("root")).unwrap();
+        let vm_dir = runtime.state_dir.join("vms").join(jail_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let api_sock = vm_dir.join("firecracker.sock");
+        std::fs::write(&api_sock, b"").unwrap();
+        let mut child = Command::new("sleep").arg("30").spawn().expect("sleep");
+        teardown_vm(
+            &runtime, &pool, &api_sock, "tap-test", ip, jail_id, &mut child,
+        );
+        assert!(!jail.exists());
+        assert!(!vm_dir.exists());
+        let again = pool.allocate().unwrap();
+        assert_eq!(again, ip);
+    }
 
     #[test]
     fn rollback_releases_ip_lease() {
