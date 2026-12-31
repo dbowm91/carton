@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use carton_config::RuntimeSection;
+use carton_config::{NodeWsSection, RuntimeSection};
 use carton_controller_api::{build_router, ControllerState, SharedObjectStorage};
 use carton_object_store::FileObjectStorage;
 use carton_provider::ProviderRegistry;
@@ -30,6 +30,7 @@ fn test_state(store: SharedStore, max_per_tenant: u32) -> (TempDir, ControllerSt
         true,
         max_per_tenant,
         RuntimeSection::default(),
+        NodeWsSection::default(),
     );
     (dir, state)
 }
