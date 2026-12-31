@@ -264,6 +264,32 @@ async fn stop_then_delete_emits_instance_deleted_sse() {
 #[tokio::test]
 async fn sse_reconnect_honors_last_event_id_without_gap() {
     let app = build_router(test_state());
+    let (first_id_tx, first_id_rx) = tokio::sync::oneshot::channel::<String>();
+
+    let app_capture = app.clone();
+    let capture_task = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/events")
+            .header("authorization", "Bearer test-key")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app_capture.oneshot(req).await.unwrap();
+        let mut stream = resp.into_body().into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            let text = String::from_utf8_lossy(&chunk);
+            for line in text.lines() {
+                if let Some(id) = line.strip_prefix("id: ") {
+                    let _ = first_id_tx.send(id.trim().to_string());
+                    return;
+                }
+            }
+        }
+        panic!("SSE stream ended without an event id");
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     let body = serde_json::json!({
         "name": "ev1",
@@ -282,26 +308,11 @@ async fn sse_reconnect_honors_last_event_id_without_gap() {
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let req = Request::builder()
-        .method("GET")
-        .uri("/v1/events")
-        .header("authorization", "Bearer test-key")
-        .body(Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let mut stream = resp.into_body().into_data_stream();
-    let mut first_id = None;
-    while first_id.is_none() {
-        let chunk = stream.next().await.expect("stream").expect("chunk");
-        let text = String::from_utf8_lossy(&chunk);
-        for line in text.lines() {
-            if let Some(id) = line.strip_prefix("id: ") {
-                first_id = Some(id.trim().to_string());
-                break;
-            }
-        }
-    }
-    drop(stream);
+    let first_id = tokio::time::timeout(Duration::from_secs(2), first_id_rx)
+        .await
+        .expect("timed out waiting for first SSE id")
+        .expect("capture task dropped sender");
+    capture_task.abort();
 
     let body = serde_json::json!({
         "name": "ev2",
@@ -320,16 +331,35 @@ async fn sse_reconnect_honors_last_event_id_without_gap() {
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let req = Request::builder()
-        .method("GET")
-        .uri("/v1/events")
-        .header("authorization", "Bearer test-key")
-        .header("last-event-id", first_id.clone().unwrap())
-        .body(Body::empty())
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let text = String::from_utf8_lossy(&bytes);
+    let (reconnect_tx, reconnect_rx) = tokio::sync::oneshot::channel::<String>();
+    let app_reconnect = app.clone();
+    let reconnect_task = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/events")
+            .header("authorization", "Bearer test-key")
+            .header("last-event-id", first_id)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app_reconnect.oneshot(req).await.unwrap();
+        let mut stream = resp.into_body().into_data_stream();
+        let mut seen = String::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+            if seen.contains("sse-b") {
+                let _ = reconnect_tx.send(seen);
+                return;
+            }
+        }
+        panic!("SSE reconnect ended before second instance event");
+    });
+
+    let text = tokio::time::timeout(Duration::from_secs(2), reconnect_rx)
+        .await
+        .expect("timed out waiting for reconnect SSE")
+        .expect("reconnect task dropped sender");
+    reconnect_task.abort();
     assert!(text.contains("instance.ready"));
     assert!(text.contains("sse-b"));
     assert!(!text.contains("sse-a"));
