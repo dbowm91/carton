@@ -71,6 +71,10 @@ pub struct BinderApplyFailedRequest {
 pub struct InstanceResponse {
     #[schema(value_type = String)]
     pub id: InstanceId,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tenant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub status: InstanceStatus,
     #[serde(default)]
     pub live: bool,

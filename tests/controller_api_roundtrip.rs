@@ -7,7 +7,7 @@ use carton_config::RuntimeSection;
 use carton_controller_api::{build_router, ControllerState};
 use carton_provider::ProviderRegistry;
 use carton_provider_process::ProcessLocalProvider;
-use carton_store::InMemoryStore;
+use carton_store::{InMemoryStore, SharedStore};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
@@ -16,7 +16,7 @@ fn test_state() -> ControllerState {
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(ProcessLocalProvider));
     ControllerState::new(
-        Arc::new(InMemoryStore::default()),
+        Arc::new(InMemoryStore::default()) as SharedStore,
         Arc::new(registry),
         "test-key".into(),
         "binder-key".into(),

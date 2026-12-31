@@ -7,7 +7,7 @@ use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 use carton_events::CartonEvent;
 use carton_provider::CreateContext;
 use carton_scheduler::place_instance;
-use carton_store::{ArtifactRecord, InstanceRecord, RunRecord, SessionRecord, Store};
+use carton_store::{ArtifactRecord, InstanceRecord, RunRecord, SessionRecord};
 use carton_wire::{
     ArtifactResponse, BinderApplyFailedRequest, CreateInstanceRequest, CreateRunRequest,
     CreateSessionRequest, InstanceResponse, InstanceStatus, PatchInstanceRequest,
@@ -137,6 +137,8 @@ async fn create_instance(
 
     let resp = InstanceResponse {
         id: id.clone(),
+        tenant: body.tenant.clone(),
+        node_id: None,
         status,
         live: false,
         endpoints,

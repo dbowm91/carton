@@ -3,7 +3,7 @@ name = "carton-store"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Persistence traits and in-memory/SQLite stubs for Carton"
+description = "Persistence traits and Postgres backing for Carton"
 
 [dependencies]
 async-trait = { workspace = true }
@@ -11,5 +11,7 @@ carton-core = { workspace = true }
 carton-events = { workspace = true }
 carton-wire = { workspace = true }
 chrono = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

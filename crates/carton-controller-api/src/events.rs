@@ -7,7 +7,6 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use carton_events::StoredEvent;
-use carton_store::Store;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::auth::{verify_api_key, verify_binder_api_key};

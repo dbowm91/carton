@@ -9,7 +9,9 @@ use tokio::sync::broadcast;
 use carton_core::{ArtifactId, InstanceId, RunId, SessionId};
 
 use crate::events::{event_age, EventRetention};
-use crate::traits::{ArtifactRecord, InstanceRecord, RunRecord, SessionRecord, Store, StoreError};
+use crate::traits::{
+    ArtifactRecord, InstanceRecord, NodeRecord, RunRecord, SessionRecord, Store, StoreError,
+};
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
@@ -18,6 +20,7 @@ pub struct InMemoryStore {
     instances: RwLock<HashMap<String, InstanceRecord>>,
     runs: RwLock<HashMap<String, RunRecord>>,
     sessions: RwLock<HashMap<String, SessionRecord>>,
+    nodes: RwLock<HashMap<String, NodeRecord>>,
     events: RwLock<Vec<StoredEvent>>,
     next_event_id: AtomicU64,
     event_tx: broadcast::Sender<StoredEvent>,
@@ -38,6 +41,7 @@ impl InMemoryStore {
             instances: RwLock::new(HashMap::new()),
             runs: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
+            nodes: RwLock::new(HashMap::new()),
             events: RwLock::new(Vec::new()),
             next_event_id: AtomicU64::new(0),
             event_tx,
@@ -93,6 +97,10 @@ impl InMemoryStore {
 
 #[async_trait]
 impl Store for InMemoryStore {
+    fn subscribe_events(&self) -> broadcast::Receiver<StoredEvent> {
+        self.event_tx.subscribe()
+    }
+
     async fn insert_artifact(&self, record: ArtifactRecord) -> Result<(), StoreError> {
         let id = record.0.id.as_str().to_string();
         self.artifacts
@@ -153,6 +161,23 @@ impl Store for InMemoryStore {
         Ok(guard.values().cloned().collect())
     }
 
+    async fn count_instances_for_tenant(&self, tenant: &str) -> Result<u32, StoreError> {
+        use carton_wire::InstanceStatus;
+        let guard = self
+            .instances
+            .read()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let count = guard
+            .values()
+            .filter(|r| {
+                r.0.tenant == tenant
+                    && r.0.status != InstanceStatus::Failed
+                    && r.0.status != InstanceStatus::Stopped
+            })
+            .count() as u32;
+        Ok(count)
+    }
+
     async fn insert_run(&self, record: RunRecord) -> Result<(), StoreError> {
         let id = record.0.id.as_str().to_string();
         self.runs
@@ -196,6 +221,31 @@ impl Store for InMemoryStore {
             .remove(id.as_str())
             .map(|_| ())
             .ok_or(StoreError::NotFound)
+    }
+
+    async fn upsert_node(&self, node: NodeRecord) -> Result<(), StoreError> {
+        self.nodes
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?
+            .insert(node.host_id.clone(), node);
+        Ok(())
+    }
+
+    async fn get_node(&self, host_id: &str) -> Result<NodeRecord, StoreError> {
+        self.nodes
+            .read()
+            .map_err(|e| StoreError::Internal(e.to_string()))?
+            .get(host_id)
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn list_nodes(&self) -> Result<Vec<NodeRecord>, StoreError> {
+        let guard = self
+            .nodes
+            .read()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(guard.values().cloned().collect())
     }
 
     async fn append_event(&self, event: CartonEvent) -> Result<StoredEvent, StoreError> {

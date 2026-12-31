@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use carton_config::RuntimeSection;
 use carton_provider::ProviderRegistry;
-use carton_store::InMemoryStore;
+use carton_store::SharedStore;
 
 #[derive(Clone)]
 pub struct ControllerState {
-    pub store: Arc<InMemoryStore>,
+    pub store: SharedStore,
     pub providers: Arc<ProviderRegistry>,
     pub api_key: String,
     pub binder_api_key: String,
@@ -17,7 +17,7 @@ pub struct ControllerState {
 
 impl ControllerState {
     pub fn new(
-        store: Arc<InMemoryStore>,
+        store: SharedStore,
         providers: Arc<ProviderRegistry>,
         api_key: String,
         binder_api_key: String,

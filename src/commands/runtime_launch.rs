@@ -4,7 +4,7 @@ use std::sync::Arc;
 use carton_config::{load_binder_toml, load_controller_toml, load_node_toml};
 use carton_controller_api::{build_router, ControllerState};
 use carton_core::{AppError, AppResult};
-use carton_store::{EventRetention, InMemoryStore};
+use carton_store::{open_store, EventRetention};
 use std::time::Duration;
 
 use crate::binder;
@@ -35,7 +35,10 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
         max_age: Duration::from_secs(u64::from(cfg.events.retention_hours) * 3600),
         max_count: cfg.events.retention_max,
     };
-    let store = Arc::new(InMemoryStore::new(retention));
+    let database_url = std::env::var(&cfg.store.database_url_env).ok();
+    let store = open_store(&cfg.store.backend, database_url.as_deref(), retention)
+        .await
+        .map_err(AppError::Config)?;
     let mut runtime = cfg.runtime.clone();
     if runtime.overlay_cidr.is_empty() {
         runtime.overlay_cidr = cfg.scheduler.overlay_cidr.clone();
