@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::http::{default_http_client, validate_site_id};
+use crate::http::{synvoid_admin_http_client, validate_site_id, HttpClientError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SynvoidError {
@@ -58,12 +58,12 @@ pub struct SynvoidAgentClient {
 }
 
 impl SynvoidAgentClient {
-    pub fn new(base: impl Into<String>, token: impl Into<String>) -> Self {
-        Self {
+    pub fn new(base: impl Into<String>, token: impl Into<String>) -> Result<Self, HttpClientError> {
+        Ok(Self {
             base: base.into(),
             token: token.into(),
-            http: default_http_client(),
-        }
+            http: synvoid_admin_http_client()?,
+        })
     }
 
     pub fn with_http(base: impl Into<String>, token: impl Into<String>, http: Client) -> Self {

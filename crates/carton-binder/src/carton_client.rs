@@ -2,7 +2,7 @@ use carton_core::InstanceId;
 use carton_wire::{InstanceResponse, InstanceStatus, PatchInstanceRequest};
 use reqwest::Client;
 
-use carton_synvoid::default_http_client;
+use carton_synvoid::{carton_api_http_client, HttpClientError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CartonClientError {
@@ -25,13 +25,13 @@ impl CartonControllerClient {
         base: impl Into<String>,
         api_key: impl Into<String>,
         binder_key: impl Into<String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, HttpClientError> {
+        Ok(Self {
             base: base.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
             binder_key: binder_key.into(),
-            http: default_http_client(),
-        }
+            http: carton_api_http_client()?,
+        })
     }
 
     pub fn with_http(

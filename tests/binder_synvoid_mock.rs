@@ -124,8 +124,11 @@ async fn run_binder_sse(
     api_key: &str,
     state: Arc<tokio::sync::Mutex<BinderLoopState>>,
 ) {
-    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
-    let carton = CartonControllerClient::new(cfg.controller_base_url(), api_key, "test-binder-key");
+    let runtime = Arc::new(
+        BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()).expect("binder runtime"),
+    );
+    let carton = CartonControllerClient::new(cfg.controller_base_url(), api_key, "test-binder-key")
+        .expect("carton client");
     let last_event_id = state.lock().await.last_event_id;
     let _ = run_sse_once(
         runtime,
@@ -230,9 +233,12 @@ async fn binder_fails_closed_when_data_plane_not_applied() {
     let store = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let cfg = binder_cfg(&synvoid.uri(), &controller_base);
-    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
+    let runtime = Arc::new(
+        BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()).expect("binder runtime"),
+    );
     let carton =
-        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key")
+            .expect("carton client");
 
     let app = build_router(test_state(store.clone()));
     let body = json!({
@@ -291,9 +297,11 @@ async fn binder_delete_removes_synvoid_site_and_clears_live() {
     let store = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let cfg = binder_cfg(&synvoid.uri(), &controller_base);
-    let runtime = Arc::new(BinderRuntime::new(cfg, "synvoid-test-token".into()));
+    let runtime =
+        Arc::new(BinderRuntime::new(cfg, "synvoid-test-token".into()).expect("binder runtime"));
     let carton =
-        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key")
+            .expect("carton client");
 
     let id = InstanceId::new_random();
     store
@@ -410,9 +418,12 @@ async fn binder_synvoid_upsert_error_reports_apply_failed() {
     let store = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let cfg = binder_cfg(&synvoid.uri(), &controller_base);
-    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
+    let runtime = Arc::new(
+        BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()).expect("binder runtime"),
+    );
     let carton =
-        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key")
+            .expect("carton client");
 
     let app = build_router(test_state(store.clone()));
     let body = json!({
@@ -477,9 +488,12 @@ async fn fleet_rehash_failure_prevents_live() {
     cfg.fleet.multi_worker_rehash = true;
     cfg.fleet.fleet_rehash_argv = vec!["/bin/false".into()];
 
-    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
+    let runtime = Arc::new(
+        BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()).expect("binder runtime"),
+    );
     let carton =
-        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key")
+            .expect("carton client");
 
     let app = build_router(test_state(store.clone()));
     let body = json!({
@@ -538,14 +552,16 @@ async fn synvoid_http_timeout_fails_bind_via_sse() {
     let store = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let cfg = binder_cfg(&synvoid.uri(), &controller_base);
-    let short_http = http_client_with_request_timeout(Duration::from_millis(400));
+    let short_http =
+        http_client_with_request_timeout(Duration::from_millis(400)).expect("test http client");
     let runtime = Arc::new(BinderRuntime::new_with_synvoid_http(
         cfg.clone(),
         "synvoid-test-token".into(),
         Some(short_http),
     ));
     let carton =
-        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key")
+            .expect("carton client");
 
     let id = create_instance_on(store.clone(), "timeout-site").await;
     run_sse_bind(cfg, runtime, carton, Duration::from_secs(3), 1).await;
@@ -591,9 +607,12 @@ async fn rollback_deletes_site_after_upstream_check_fails() {
     let mut cfg = binder_cfg(&synvoid.uri(), &controller_base);
     cfg.behavior.check_upstream_before_live = true;
 
-    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
+    let runtime = Arc::new(
+        BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()).expect("binder runtime"),
+    );
     let carton =
-        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key")
+            .expect("carton client");
 
     let id = create_instance_on(store.clone(), "upstream-fail").await;
     run_sse_bind(cfg, runtime, carton, Duration::from_secs(3), 1).await;
@@ -645,9 +664,12 @@ async fn rollback_restores_prior_config_after_upstream_check_fails() {
     let mut cfg = binder_cfg(&synvoid.uri(), &controller_base);
     cfg.behavior.check_upstream_before_live = true;
 
-    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
+    let runtime = Arc::new(
+        BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()).expect("binder runtime"),
+    );
     let carton =
-        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key")
+            .expect("carton client");
 
     let id = create_instance_on(store.clone(), "restore-site").await;
     run_sse_bind(cfg, runtime, carton, Duration::from_secs(3), 1).await;
@@ -683,9 +705,12 @@ async fn rollback_after_live_patch_denied_via_sse() {
     let store = Arc::new(InMemoryStore::new(EventRetention::default()));
     let (controller_base, server) = start_controller(store.clone()).await;
     let cfg = binder_cfg(&synvoid.uri(), &controller_base);
-    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
+    let runtime = Arc::new(
+        BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()).expect("binder runtime"),
+    );
     let carton =
-        CartonControllerClient::new(controller_base.clone(), "test-api-key", "wrong-binder-key");
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "wrong-binder-key")
+            .expect("carton client");
 
     let id = create_instance_on(store.clone(), "patch-fail").await;
     run_sse_bind(cfg, runtime, carton, Duration::from_secs(3), 1).await;
@@ -738,9 +763,12 @@ async fn multi_pop_partial_success_rolls_back_successful_pop() {
     let mut cfg = binder_cfg(&pop_a.uri(), &controller_base);
     cfg.synvoid.admin_urls = vec![pop_a.uri(), pop_b.uri()];
 
-    let runtime = Arc::new(BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()));
+    let runtime = Arc::new(
+        BinderRuntime::new(cfg.clone(), "synvoid-test-token".into()).expect("binder runtime"),
+    );
     let carton =
-        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key");
+        CartonControllerClient::new(controller_base.clone(), "test-api-key", "test-binder-key")
+            .expect("carton client");
 
     let id = create_instance_on(store.clone(), "dual-pop").await;
     run_sse_bind(cfg, runtime, carton, Duration::from_secs(3), 1).await;

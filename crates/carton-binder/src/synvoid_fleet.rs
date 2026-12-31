@@ -21,7 +21,9 @@ impl SynvoidFleet {
                 let trimmed = base.trim_end_matches('/').to_string();
                 let client = match &http {
                     Some(h) => SynvoidAgentClient::with_http(trimmed.clone(), token, h.clone()),
-                    None => SynvoidAgentClient::new(trimmed.clone(), token.to_string()),
+                    None => SynvoidAgentClient::new(trimmed.clone(), token.to_string()).expect(
+                        "synvoid HTTP client (validate CARTON_SYNVOID_CA_CERT at binder startup)",
+                    ),
                 };
                 (trimmed, client)
             })

@@ -34,6 +34,7 @@ Site `POST`/`PUT` responses include `data_plane: { applied, router_epoch?, skipp
 
 - SynVoid `[agent_deploy].enabled = true` and upstream allowlist including carton guest URLs.
 - `synvoid --mint-agent-token carton-binder` → binder `CARTON_SYNVOID_AGENT_TOKEN`.
+- HTTPS admin with a private CA: set `CARTON_SYNVOID_CA_CERT` to the PEM CA file; use an `admin_url` host that matches the server cert (e.g. `https://127.0.0.1:19441` with IP SAN, not bare `localhost` unless the cert includes it).
 - Controller `binder_api_key_env` matches binder `carton.binder_api_key_env`.
 - DNS/TLS on the operator SynVoid `main.toml` pointing public vhosts at the edge listener.
 
