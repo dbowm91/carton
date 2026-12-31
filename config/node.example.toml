@@ -13,7 +13,8 @@ plain_firecracker = false
 firecracker_bin = "/usr/bin/firecracker"
 jailer_bin = "/usr/bin/jailer"
 jailer_chroot_base = "/srv/jailer"
-jailer_uid = 0
+# Unprivileged user Firecracker runs as inside the jailer chroot (create `carton` with this uid on the host).
+jailer_uid = 1000
 jailer_gid = 1000
 
 [network]

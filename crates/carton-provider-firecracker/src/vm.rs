@@ -1,6 +1,6 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
 use carton_config::RuntimeSection;
 use carton_wire::{Endpoint, EndpointScope};
@@ -170,6 +170,11 @@ pub fn spawn_vm(
     })
 }
 
+/// Non-blocking check whether the Firecracker or jailer parent process has exited.
+pub fn child_exit_status(child: &mut Child) -> Option<ExitStatus> {
+    child.try_wait().ok().flatten()
+}
+
 pub fn teardown_vm(
     runtime: &RuntimeSection,
     ip_pool: &IpPool,
@@ -291,6 +296,14 @@ mod tests {
         assert!(!vm_dir.exists());
         let again = pool.allocate().unwrap();
         assert_eq!(again, ip);
+    }
+
+    #[test]
+    fn child_exit_status_detects_finished_process() {
+        let mut child = Command::new("false").spawn().expect("false");
+        assert!(child_exit_status(&mut child).is_none());
+        let _ = child.wait();
+        assert!(child_exit_status(&mut child).is_some());
     }
 
     #[test]
