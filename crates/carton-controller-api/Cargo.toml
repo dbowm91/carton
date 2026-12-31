@@ -8,6 +8,7 @@ license = "MIT"
 axum = { workspace = true }
 async-stream = { workspace = true }
 carton-artifact = { workspace = true }
+carton-config = { workspace = true }
 carton-core = { workspace = true }
 carton-events = { workspace = true }
 chrono = { workspace = true }

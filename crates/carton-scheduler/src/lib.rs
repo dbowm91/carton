@@ -28,6 +28,7 @@ mod tests {
             name: "x".into(),
             tenant: "t".into(),
             artifact_id: "art".into(),
+            kernel_artifact_id: String::new(),
             resources: Default::default(),
             network: Default::default(),
             env: Default::default(),

@@ -36,7 +36,14 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
         max_count: cfg.events.retention_max,
     };
     let store = Arc::new(InMemoryStore::new(retention));
-    let providers = Arc::new(build_default_registry(cfg.policy.allow_process_local));
+    let mut runtime = cfg.runtime.clone();
+    if runtime.overlay_cidr.is_empty() {
+        runtime.overlay_cidr = cfg.scheduler.overlay_cidr.clone();
+    }
+    let providers = Arc::new(
+        build_default_registry(cfg.policy.allow_process_local, &runtime)
+            .map_err(AppError::Config)?,
+    );
     let state = ControllerState::new(
         store,
         providers,
@@ -44,6 +51,7 @@ async fn launch_controller(config_path: Option<&str>) -> AppResult<()> {
         binder_api_key,
         cfg.policy.allow_process_local,
         cfg.policy.untrusted_code_requires_microvm,
+        runtime,
     );
     let app = build_router(state);
     controller::serve(app, &cfg.server.listen).await
@@ -54,7 +62,8 @@ async fn launch_node(config_path: Option<&str>) -> AppResult<()> {
     let bytes =
         std::fs::read(dir.join("node.toml")).map_err(|e| AppError::Config(e.to_string()))?;
     let cfg = load_node_toml(&bytes)?;
-    let providers = Arc::new(build_default_registry(true));
+    let runtime = carton_config::RuntimeSection::from_node(&cfg);
+    let providers = Arc::new(build_default_registry(true, &runtime).map_err(AppError::Config)?);
     node::serve(cfg, providers).await
 }
 

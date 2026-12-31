@@ -269,6 +269,13 @@ version = "0.1.0"
 dependencies = [
  "carton-core",
  "carton-wire",
+ "hex",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -319,6 +326,7 @@ dependencies = [
  "async-stream",
  "axum",
  "carton-artifact",
+ "carton-config",
  "carton-core",
  "carton-events",
  "carton-provider",
@@ -414,11 +422,17 @@ name = "carton-provider-firecracker"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "carton-config",
  "carton-provider",
  "carton-wire",
+ "hex",
  "libc",
  "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 
@@ -1442,6 +1456,7 @@ checksum = "d19c46a6fdd48bc4dab94b6103fccc55d34c67cc0ad04653aad4ea2a07cd7bbb"
 dependencies = [
  "base64",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",

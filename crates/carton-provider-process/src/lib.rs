@@ -81,8 +81,11 @@ mod tests {
             .create(CreateContext {
                 tenant: "t".into(),
                 name: "dev".into(),
+                instance_id: "inst_test".into(),
                 provider: spec,
                 expose_port: 18080,
+                resources: Default::default(),
+                boot: None,
             })
             .await
             .expect("create");

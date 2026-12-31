@@ -1,0 +1,56 @@
+# Carton node systemd units (M1)
+
+Run the node agent and Firecracker workloads as root (or with capabilities for `ip`, `nft`, and KVM device access). Production nodes should use the **jailer** path; enable `plain_firecracker` only in dev.
+
+## Prerequisites
+
+- `/dev/kvm` readable by the service user (e.g. `sugarwookie` in `kvm` group on lab hosts).
+- Bridge `carton0` with gateway `10.42.0.1/16` on the node; enable IPv4 forwarding and NAT for guest egress (`10.42.0.0/16`).
+- Firecracker and jailer binaries pinned (e.g. `/usr/bin/firecracker`, `/usr/bin/jailer`).
+- Artifact cache directory (`network.artifact_cache_dir`) and runtime state (`/var/lib/carton/runtime`).
+
+## `carton-node.service` (example)
+
+```ini
+[Unit]
+Description=Carton node agent
+After=network-online.target carton-bridge.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=CARTON_NODE_TOKEN=change-me
+ExecStart=/usr/local/bin/carton serve-node --config-path /etc/carton
+Restart=on-failure
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Jailer is selected via `node.toml` (`provider.use_jailer = true`). Firecracker API sockets live under the jailer chroot (`jailer_chroot_base`); the provider connects on the host at `/srv/jailer/firecracker/<id>/root/run/firecracker.socket`.
+
+## `carton-bridge.service` (example)
+
+```ini
+[Unit]
+Description=Carton VM bridge carton0
+Before=carton-node.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/carton-net-up carton0 10.42.0.0/16
+ExecStop=/usr/bin/ip link del carton0
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Install an operator script or use documented `ip link` / `nft` commands to create the bridge, assign `10.42.0.1/16`, and add a masquerade rule for `10.42.0.0/16`.
+
+## SynVoid upstream allowlist
+
+Guest endpoints use `http://10.42.<x>.<y>:<port>`. Configure SynVoid `[agent_deploy].upstream_allowlist` with prefix `http://10.42.` (no localhost port forwarding).

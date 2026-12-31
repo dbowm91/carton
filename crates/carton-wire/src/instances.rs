@@ -33,7 +33,11 @@ impl Default for InstanceResources {
 pub struct CreateInstanceRequest {
     pub name: String,
     pub tenant: String,
+    /// Rootfs artifact id (`RootfsSnapshot`).
     pub artifact_id: String,
+    /// Pinned kernel artifact id (`GuestKernel`); required for `local-firecracker`.
+    #[serde(default)]
+    pub kernel_artifact_id: String,
     #[serde(default = "default_resources")]
     pub resources: InstanceResources,
     #[serde(default)]
@@ -76,6 +80,9 @@ pub struct InstanceResponse {
     pub health: Option<HealthProbe>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Provider job id for stop/delete teardown (microVM processes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_job_id: Option<String>,
 }
 
 fn default_expose_port() -> u16 {

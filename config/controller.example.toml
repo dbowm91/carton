@@ -16,6 +16,17 @@ allow_process_local = true
 [scheduler]
 overlay_cidr = "10.42.0.0/16"
 
+[runtime]
+artifact_cache_dir = "/var/lib/carton/artifacts"
+state_dir = "/var/lib/carton/runtime"
+bridge_name = "carton0"
+overlay_cidr = "10.42.0.0/16"
+use_jailer = true
+firecracker_bin = "/usr/bin/firecracker"
+jailer_bin = "/usr/bin/jailer"
+jailer_chroot_base = "/srv/jailer"
+jailer_gid = 1000
+
 [events]
 retention_hours = 24
 retention_max = 10000

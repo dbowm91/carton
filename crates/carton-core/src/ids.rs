@@ -12,6 +12,18 @@ macro_rules! id_newtype {
                 Self(format!("{}{}", $prefix, Uuid::new_v4().simple()))
             }
 
+            /// Content-addressed id from a `sha256:<hex>` digest string.
+            pub fn from_sha256_digest(digest: &str) -> Option<Self> {
+                let hex = digest.strip_prefix("sha256:")?;
+                if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
+                Some(Self(format!(
+                    concat!($prefix, "sha256_{}"),
+                    hex.to_ascii_lowercase()
+                )))
+            }
+
             pub fn parse(raw: &str) -> Option<Self> {
                 raw.strip_prefix($prefix)
                     .filter(|s| !s.is_empty())
