@@ -19,7 +19,7 @@ pub async fn launch(action: PlannedAction, config_path: Option<&str>) -> AppResu
         PlannedAction::ServeController => launch_controller(config_path).await,
         PlannedAction::ServeNode => launch_node(config_path).await,
         PlannedAction::ServeBinder => launch_binder(config_path).await,
-        other => crate::commands::execute::execute(other, config_path),
+        other => crate::commands::execute::execute(other, config_path).await,
     }
 }
 

@@ -9,4 +9,9 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 carton-config = { workspace = true }
 carton-core = { workspace = true }
+carton-wire = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true }
+utoipa = { workspace = true }
