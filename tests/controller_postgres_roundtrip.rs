@@ -657,3 +657,72 @@ async fn postgres_concurrent_stop_and_delete_release_capacity() {
 
     drop_isolated_postgres(&pg).await;
 }
+
+#[tokio::test]
+async fn unowned_run_and_session_requests_do_not_create_durable_work() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use carton_config::{NodeWsSection, RuntimeSection};
+    use carton_controller_api::{build_router, ControllerState};
+    use carton_object_store::FileObjectStorage;
+    use carton_provider::ProviderRegistry;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let Ok(pg) = open_isolated_postgres(EventRetention {
+        max_age: Duration::from_secs(3600),
+        max_count: 1000,
+    })
+    .await
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(ControllerState::new(
+        pg.store.clone(),
+        Arc::new(FileObjectStorage::open(dir.path()).unwrap()),
+        Arc::new(ProviderRegistry::new()),
+        "test-key".into(),
+        "binder-key".into(),
+        true,
+        true,
+        20,
+        RuntimeSection::default(),
+        NodeWsSection::default(),
+    ));
+    for (path, body) in [
+        (
+            "/v1/runs",
+            serde_json::json!({"artifact_id":"art_fixture", "provider":{"type":"local-firecracker"}}),
+        ),
+        (
+            "/v1/sessions",
+            serde_json::json!({"tenant":"fixture", "repo_url":"https://example.invalid/unused", "provider":{"type":"process-local"}}),
+        ),
+    ] {
+        for _ in 0..3 {
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", "Bearer test-key")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::NOT_IMPLEMENTED
+            );
+        }
+    }
+    let pool = sqlx::PgPool::connect(&pg.url).await.unwrap();
+    for table in ["runs", "sessions", "instances", "events_outbox"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "unexpected durable records in {table}");
+    }
+    pool.close().await;
+    drop(app);
+    drop_isolated_postgres(&pg).await;
+}

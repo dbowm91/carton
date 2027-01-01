@@ -10,14 +10,13 @@ use carton_events::CartonEvent;
 use carton_object_store::ObjectStoreError;
 use carton_provider::CreateContext;
 use carton_store::{
-    ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, RunRecord,
-    SessionRecord, StoreError, INSTANCE_DELETED_LABEL,
+    ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, StoreError,
+    INSTANCE_DELETED_LABEL,
 };
 use carton_wire::{
     ArtifactResponse, BinderApplyFailedRequest, CreateInstanceRequest, CreateRunRequest,
     CreateSessionRequest, EnrollNodeRequest, EnrollNodeResponse, InstanceResponse, InstanceStatus,
-    PatchInstanceRequest, RegisterArtifactRequest, RunResponse, RunStatus, SessionResponse,
-    SessionStatus,
+    PatchInstanceRequest, RegisterArtifactRequest, RunResponse, SessionResponse,
 };
 use chrono::Utc;
 use tokio_util::io::ReaderStream;
@@ -651,20 +650,7 @@ async fn create_run(
     require_auth(State(state.clone()), &headers).await?;
     enforce_policy(&state, &body.provider.provider_type)?;
 
-    let id = RunId::new_random();
-    let resp = RunResponse {
-        id: id.clone(),
-        status: RunStatus::Pending,
-        endpoints: vec![],
-        exit_code: None,
-    };
-    let _ = body;
-    state
-        .store
-        .insert_run(RunRecord(resp.clone()))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(resp))
+    Err(StatusCode::NOT_IMPLEMENTED)
 }
 
 async fn get_run(
@@ -690,21 +676,7 @@ async fn create_session(
     require_auth(State(state.clone()), &headers).await?;
     enforce_policy(&state, &body.provider.provider_type)?;
 
-    let id = SessionId::new_random();
-    let resp = SessionResponse {
-        id: id.clone(),
-        status: SessionStatus::Pending,
-        live: false,
-        endpoints: vec![],
-        labels: body.labels.clone(),
-    };
-    let _ = body;
-    state
-        .store
-        .insert_session(SessionRecord(resp.clone()))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(resp))
+    Err(StatusCode::NOT_IMPLEMENTED)
 }
 
 async fn get_session(
