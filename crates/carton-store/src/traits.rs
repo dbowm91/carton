@@ -129,6 +129,8 @@ pub struct NodePendingCommandRow {
     pub host_id: String,
     pub instance_id: InstanceId,
     pub intent: NodeIntentKind,
+    pub dispatch_failures: u32,
+    pub next_retry_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]

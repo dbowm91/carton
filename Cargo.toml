@@ -139,7 +139,8 @@ incremental = false
 
 [dev-dependencies]
 futures-util = { workspace = true }
-carton = { path = ".", default-features = false, features = ["dev-process"] }
+carton = { path = ".", default-features = false, features = ["dev-process", "local-firecracker"] }
+carton-provider-firecracker = { workspace = true }
 carton-node-agent = { workspace = true, features = ["dev-process"] }
 hex = "0.4"
 sha2 = { workspace = true }

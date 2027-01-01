@@ -1328,18 +1328,22 @@ impl Store for PostgresStore {
         };
         sqlx::query(
             r#"
-            INSERT INTO node_pending_commands (command_id, host_id, instance_id, intent)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO node_pending_commands (command_id, host_id, instance_id, intent, dispatch_failures, next_retry_at)
+            VALUES ($1, $2, $3, $4, $5, $6)
             ON CONFLICT (command_id) DO UPDATE
             SET host_id = EXCLUDED.host_id,
                 instance_id = EXCLUDED.instance_id,
-                intent = EXCLUDED.intent
+                intent = EXCLUDED.intent,
+                dispatch_failures = EXCLUDED.dispatch_failures,
+                next_retry_at = EXCLUDED.next_retry_at
             "#,
         )
         .bind(&row.command_id)
         .bind(&row.host_id)
         .bind(row.instance_id.as_str())
         .bind(intent)
+        .bind(i32::try_from(row.dispatch_failures).unwrap_or(i32::MAX))
+        .bind(row.next_retry_at)
         .execute(&self.pool)
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1359,36 +1363,41 @@ impl Store for PostgresStore {
         &self,
         host_id: &str,
     ) -> Result<Vec<crate::traits::NodePendingCommandRow>, StoreError> {
-        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-            r#"
-            SELECT command_id, host_id, instance_id, intent
+        let rows: Vec<(String, String, String, String, i32, Option<DateTime<Utc>>)> =
+            sqlx::query_as(
+                r#"
+            SELECT command_id, host_id, instance_id, intent, dispatch_failures, next_retry_at
             FROM node_pending_commands WHERE host_id = $1 ORDER BY created_at
             "#,
-        )
-        .bind(host_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+            )
+            .bind(host_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
         rows.into_iter()
-            .map(|(command_id, host_id, instance_id, intent)| {
-                let id = InstanceId::parse(&instance_id)
-                    .ok_or_else(|| StoreError::Internal("bad instance id in pending".into()))?;
-                let intent = match intent.as_str() {
-                    "stop" => crate::traits::NodeIntentKind::Stop,
-                    "delete" => crate::traits::NodeIntentKind::Delete,
-                    other => {
-                        return Err(StoreError::Internal(format!(
-                            "unknown pending intent {other}"
-                        )));
-                    }
-                };
-                Ok(crate::traits::NodePendingCommandRow {
-                    command_id,
-                    host_id,
-                    instance_id: id,
-                    intent,
-                })
-            })
+            .map(
+                |(command_id, host_id, instance_id, intent, dispatch_failures, next_retry_at)| {
+                    let id = InstanceId::parse(&instance_id)
+                        .ok_or_else(|| StoreError::Internal("bad instance id in pending".into()))?;
+                    let intent = match intent.as_str() {
+                        "stop" => crate::traits::NodeIntentKind::Stop,
+                        "delete" => crate::traits::NodeIntentKind::Delete,
+                        other => {
+                            return Err(StoreError::Internal(format!(
+                                "unknown pending intent {other}"
+                            )));
+                        }
+                    };
+                    Ok(crate::traits::NodePendingCommandRow {
+                        command_id,
+                        host_id,
+                        instance_id: id,
+                        intent,
+                        dispatch_failures: u32::try_from(dispatch_failures).unwrap_or(u32::MAX),
+                        next_retry_at,
+                    })
+                },
+            )
             .collect()
     }
 

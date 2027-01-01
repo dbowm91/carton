@@ -498,8 +498,11 @@ async fn stop_instance(
                 .await;
             if dispatch_stop_instance(&state, node_id, &id, &command_id)
                 .await
-                .is_err()
+                .is_ok()
             {
+                state.node_commands.mark_command_sent(&command_id).await;
+            } else {
+                state.node_commands.note_dispatch_failure(&command_id).await;
                 state
                     .node_commands
                     .requeue_after_dispatch_failure(
@@ -555,8 +558,11 @@ async fn delete_instance(
                 .await;
             if dispatch_delete_instance(&state, node_id, &id, &command_id)
                 .await
-                .is_err()
+                .is_ok()
             {
+                state.node_commands.mark_command_sent(&command_id).await;
+            } else {
+                state.node_commands.note_dispatch_failure(&command_id).await;
                 state
                     .node_commands
                     .requeue_after_dispatch_failure(

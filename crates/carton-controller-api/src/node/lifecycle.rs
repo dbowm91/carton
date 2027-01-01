@@ -116,8 +116,10 @@ pub async fn run_starting_timeout_watchdog(state: ControllerState) {
                 if state.nodes.is_connected(node_id).await {
                     if dispatch_stop_instance(&state, node_id, &id, &command_id)
                         .await
-                        .is_err()
+                        .is_ok()
                     {
+                        state.node_commands.mark_command_sent(&command_id).await;
+                    } else {
                         state.node_commands.note_dispatch_failure(&command_id).await;
                         state
                             .node_commands
@@ -232,7 +234,16 @@ pub async fn replay_queued_node_intents(state: &ControllerState, host_id: &str) 
                 dispatch_delete_instance(state, host_id, &item.instance_id, &item.command_id).await
             }
         };
-        if dispatch_ok.is_err() {
+        if dispatch_ok.is_ok() {
+            state
+                .node_commands
+                .mark_command_sent(&item.command_id)
+                .await;
+        } else {
+            state
+                .node_commands
+                .note_dispatch_failure(&item.command_id)
+                .await;
             state
                 .node_commands
                 .requeue_after_dispatch_failure(host_id, item)
@@ -253,15 +264,6 @@ pub async fn run_pending_command_retry_loop(state: ControllerState) {
                     .await;
                 continue;
             }
-            state
-                .node_commands
-                .register_dispatch(
-                    item.command_id.clone(),
-                    &host_id,
-                    &item.instance_id,
-                    item.intent,
-                )
-                .await;
             let dispatch_ok = match item.intent {
                 NodeInstanceIntent::Stop => {
                     dispatch_stop_instance(&state, &host_id, &item.instance_id, &item.command_id)
@@ -272,7 +274,12 @@ pub async fn run_pending_command_retry_loop(state: ControllerState) {
                         .await
                 }
             };
-            if dispatch_ok.is_err() {
+            if dispatch_ok.is_ok() {
+                state
+                    .node_commands
+                    .mark_command_sent(&item.command_id)
+                    .await;
+            } else {
                 state
                     .node_commands
                     .note_dispatch_failure(&item.command_id)
