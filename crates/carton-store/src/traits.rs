@@ -111,6 +111,26 @@ pub enum InstanceWriteGuard {
     NotStopped,
     /// Binder `live` patch only when `ready`.
     StatusReady,
+    /// Node `ready` report: only from non-terminal active placement states.
+    ReportReady,
+    /// Node `failed` report: not from already terminal rows.
+    ReportFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeIntentKind {
+    Stop,
+    Delete,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodePendingCommandRow {
+    pub command_id: String,
+    pub host_id: String,
+    pub instance_id: InstanceId,
+    pub intent: NodeIntentKind,
+    pub dispatch_failures: u32,
+    pub next_retry_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +211,27 @@ pub trait Store: Send + Sync {
     async fn upsert_node(&self, node: NodeRecord) -> Result<(), StoreError>;
     async fn get_node(&self, host_id: &str) -> Result<NodeRecord, StoreError>;
     async fn list_nodes(&self) -> Result<Vec<NodeRecord>, StoreError>;
+
+    async fn upsert_node_pending_command(
+        &self,
+        row: &NodePendingCommandRow,
+    ) -> Result<(), StoreError>;
+    async fn delete_node_pending_command(&self, command_id: &str) -> Result<(), StoreError>;
+    async fn list_node_pending_commands_for_host(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<NodePendingCommandRow>, StoreError>;
+
+    async fn mark_instance_starting(
+        &self,
+        instance_id: &InstanceId,
+        at: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+    async fn clear_instance_starting(&self, instance_id: &InstanceId) -> Result<(), StoreError>;
+    async fn list_instance_starting_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<(InstanceId, DateTime<Utc>)>, StoreError>;
 
     /// Append to the durable outbox (monotonic `id`). Subscribers are notified after commit.
     async fn append_event(&self, event: CartonEvent) -> Result<StoredEvent, StoreError>;

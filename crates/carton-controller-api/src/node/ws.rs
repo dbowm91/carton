@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
@@ -151,15 +152,44 @@ async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
             }
             NodeMessage::InstanceStatusReport(report) => {
                 state.nodes.touch(&host_id, session_id).await;
-                tracing::info!(
-                    instance_id = %report.instance_id,
-                    status = %report.status,
-                    "node instance status report"
-                );
+                match crate::node::lifecycle::apply_instance_status_report(
+                    &state, &host_id, &report,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if !report.report_id.is_empty() {
+                            let _ = send_json(
+                                &tx,
+                                &NodeMessage::InstanceStatusReportAck {
+                                    report_id: report.report_id.clone(),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(%e, instance_id = %report.instance_id, "status report apply failed");
+                    }
+                }
             }
+            NodeMessage::InstanceStatusReportAck { .. } => {}
             NodeMessage::CommandAck(ack) => {
                 state.nodes.touch(&host_id, session_id).await;
-                tracing::debug!(command_id = %ack.command_id, ok = ack.ok, "node command ack");
+                let instance_id = state
+                    .node_commands
+                    .peek_instance_for_ack(&ack.command_id)
+                    .await;
+                let lock = if let Some(id) = instance_id.as_deref() {
+                    crate::node::lifecycle::instance_lifecycle_mutex(&state, id).await
+                } else {
+                    Arc::new(tokio::sync::Mutex::new(()))
+                };
+                let _guard = lock.lock().await;
+                if let Err(e) = crate::node::lifecycle::on_command_ack(&state, &host_id, &ack).await
+                {
+                    tracing::warn!(%e, command_id = %ack.command_id, "command ack failed");
+                }
             }
             other => {
                 let _ = send_json(
@@ -274,6 +304,7 @@ async fn handle_register(
         ok: false,
         error: Some(e),
     })?;
+    crate::node::lifecycle::replay_queued_node_intents(state, &reg.host_id).await;
     Ok((reg.host_id, session_id))
 }
 
@@ -324,11 +355,7 @@ pub(crate) async fn run_node_watchdog(state: ControllerState) {
         let max_idle = Duration::from_secs(state.node_ws.node_heartbeat_timeout_secs);
         let stale = state.nodes.sweep_stale(max_idle).await;
         for (host_id, session_id) in stale {
-            state
-                .nodes
-                .disconnect_if_session(&host_id, session_id)
-                .await;
-            if !state.nodes.is_connected(&host_id).await {
+            if state.nodes.evict_stale_session(&host_id, session_id).await {
                 let _ = mark_offline(&state, &host_id).await;
             }
         }

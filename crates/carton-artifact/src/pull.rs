@@ -46,9 +46,13 @@ pub fn ensure_cached(cache_dir: &Path, artifact: &ArtifactResponse) -> Result<Pa
         std::fs::copy(&src, &staging)?;
     } else if let Some(url) = artifact.source.get("https").and_then(|v| v.as_str()) {
         pull_https(url, &staging)?;
+    } else if artifact.source.get("controller").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(PullError::Validation(
+            "controller artifact requires blob download fetch".into(),
+        ));
     } else {
         return Err(PullError::Validation(
-            "artifact source missing file or https".into(),
+            "artifact source missing file, https, or controller blob".into(),
         ));
     }
 
@@ -72,6 +76,56 @@ fn verify_file(path: &Path, digest: &str) -> Result<(), PullError> {
         )));
     }
     Ok(())
+}
+
+/// Stream bytes into the cache staging file while hashing (no full buffering).
+pub fn ensure_cached_from_blob_stream<R: Read>(
+    cache_dir: &Path,
+    artifact: &ArtifactResponse,
+    mut reader: R,
+) -> Result<PathBuf, PullError> {
+    use sha2::{Digest, Sha256};
+
+    std::fs::create_dir_all(cache_dir)?;
+    let digest_key = digest_hex_key(&artifact.digest)?;
+    let dest = cache_dir.join(&digest_key);
+    if dest.is_file() {
+        verify_file(&dest, &artifact.digest)?;
+        return Ok(dest);
+    }
+    let staging = cache_dir.join(format!(
+        "{digest_key}.{}.partial",
+        uuid::Uuid::new_v4().as_simple()
+    ));
+    let mut file = std::fs::File::create(&staging)?;
+    let expected = parse_sha256_digest(&artifact.digest)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n])?;
+    }
+    file.sync_all()?;
+    if hasher.finalize().as_slice() != expected {
+        let _ = std::fs::remove_file(&staging);
+        return Err(PullError::Validation(
+            "digest mismatch for streamed blob".into(),
+        ));
+    }
+    std::fs::rename(&staging, &dest)?;
+    Ok(dest)
+}
+
+pub fn ensure_cached_from_blob_bytes(
+    cache_dir: &Path,
+    artifact: &ArtifactResponse,
+    bytes: &[u8],
+) -> Result<PathBuf, PullError> {
+    ensure_cached_from_blob_stream(cache_dir, artifact, bytes)
 }
 
 fn pull_https(url: &str, dest: &Path) -> Result<(), PullError> {

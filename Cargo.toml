@@ -139,7 +139,11 @@ incremental = false
 
 [dev-dependencies]
 futures-util = { workspace = true }
-carton = { path = ".", default-features = false, features = ["dev-process"] }
+carton = { path = ".", default-features = false, features = ["dev-process", "local-firecracker"] }
+carton-provider-firecracker = { workspace = true }
+carton-node-agent = { workspace = true, features = ["dev-process"] }
+hex = "0.4"
+sha2 = { workspace = true }
 carton-config = { workspace = true }
 carton-controller-api = { workspace = true }
 carton-provider = { workspace = true }
@@ -181,6 +185,18 @@ path = "tests/scheduler_placement_roundtrip.rs"
 [[test]]
 name = "placement_capacity_release"
 path = "tests/placement_capacity_release.rs"
+
+[[test]]
+name = "node_lifecycle_dispatch"
+path = "tests/node_lifecycle_dispatch.rs"
+
+[[test]]
+name = "node_agent_artifacts"
+path = "tests/node_agent_artifacts.rs"
+
+[[test]]
+name = "node_lifecycle_regressions"
+path = "tests/node_lifecycle_regressions.rs"
 
 [[test]]
 name = "controller_postgres_roundtrip"

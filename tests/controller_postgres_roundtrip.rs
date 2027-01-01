@@ -456,3 +456,204 @@ async fn postgres_placement_releases_capacity_after_ready_delete() {
 
     drop_isolated_postgres(&pg).await;
 }
+
+async fn seed_pg_worker(store: &carton_store::SharedStore) {
+    store
+        .upsert_node(NodeRecord {
+            host_id: "pg-worker".into(),
+            kvm: true,
+            vcpu_free: 8,
+            mem_mb_free: 8192,
+            vcpu_reserved: 0,
+            mem_mb_reserved: 0,
+            instances_running: 0,
+            schedulable: true,
+            last_seen: Utc::now(),
+            token_hash: None,
+        })
+        .await
+        .expect("upsert node");
+}
+
+fn pg_create_body(vcpu: u32, mem: u32) -> CreateInstanceRequest {
+    CreateInstanceRequest {
+        name: "pg".into(),
+        tenant: "t".into(),
+        artifact_id: "art".into(),
+        provider: ProviderRef {
+            provider_type: "process-local".into(),
+            preferences: serde_json::Value::Null,
+        },
+        kernel_artifact_id: String::new(),
+        resources: InstanceResources {
+            vcpu,
+            memory_mb: mem,
+        },
+        network: InstanceNetwork::default(),
+        env: BTreeMap::new(),
+        labels: BTreeMap::new(),
+    }
+}
+
+async fn pg_place_ready(store: &carton_store::SharedStore, vcpu: u32, mem: u32) -> InstanceId {
+    let id = InstanceId::new_random();
+    let body = pg_create_body(vcpu, mem);
+    let pending = InstanceRecord::new(InstanceResponse {
+        id: id.clone(),
+        tenant: "t".into(),
+        node_id: None,
+        status: InstanceStatus::Pending,
+        live: false,
+        endpoints: vec![],
+        health: None,
+        labels: BTreeMap::new(),
+        provider_job_id: None,
+    });
+    store
+        .place_and_insert_instance(0, &["pg-worker".into()], false, &body, pending)
+        .await
+        .expect("place");
+    let mut ready = store.get_instance(&id).await.unwrap().response;
+    ready.status = InstanceStatus::Ready;
+    ready.node_id = Some("pg-worker".into());
+    store
+        .replace_instance_guarded(
+            InstanceWriteGuard::NotStopped,
+            InstanceRecord::new(ready),
+            None,
+        )
+        .await
+        .expect("ready");
+    id
+}
+
+#[tokio::test]
+async fn postgres_stop_releases_placement_capacity() {
+    let Ok(pg) = open_isolated_postgres(EventRetention {
+        max_age: Duration::from_secs(3600),
+        max_count: 1000,
+    })
+    .await
+    else {
+        return;
+    };
+    let store = pg.store.clone();
+    seed_pg_worker(&store).await;
+    let id = pg_place_ready(&store, 2, 1024).await;
+
+    store.stop_instance_row(&id, None).await.expect("stop");
+
+    let node = store.get_node("pg-worker").await.unwrap();
+    assert_eq!(node.vcpu_reserved, 0);
+    assert_eq!(node.mem_mb_reserved, 0);
+
+    drop_isolated_postgres(&pg).await;
+}
+
+#[tokio::test]
+async fn postgres_failed_create_release_frees_capacity() {
+    let Ok(pg) = open_isolated_postgres(EventRetention {
+        max_age: Duration::from_secs(3600),
+        max_count: 1000,
+    })
+    .await
+    else {
+        return;
+    };
+    let store = pg.store.clone();
+    seed_pg_worker(&store).await;
+
+    let id = InstanceId::new_random();
+    let body = pg_create_body(4, 2048);
+    let pending = InstanceRecord::new(InstanceResponse {
+        id: id.clone(),
+        tenant: "t".into(),
+        node_id: None,
+        status: InstanceStatus::Pending,
+        live: false,
+        endpoints: vec![],
+        health: None,
+        labels: BTreeMap::new(),
+        provider_job_id: None,
+    });
+    store
+        .place_and_insert_instance(0, &["pg-worker".into()], false, &body, pending)
+        .await
+        .expect("place");
+
+    let mut failed = store.get_instance(&id).await.unwrap().response;
+    failed.status = InstanceStatus::Failed;
+    store
+        .replace_instance_guarded(
+            InstanceWriteGuard::NotStopped,
+            InstanceRecord::new(failed),
+            None,
+        )
+        .await
+        .expect("failed");
+    store
+        .release_instance_placement(&id)
+        .await
+        .expect("release");
+
+    let node = store.get_node("pg-worker").await.unwrap();
+    assert_eq!(node.vcpu_reserved, 0);
+    assert_eq!(node.mem_mb_reserved, 0);
+
+    drop_isolated_postgres(&pg).await;
+}
+
+#[tokio::test]
+async fn postgres_concurrent_stop_and_delete_release_capacity() {
+    let Ok(pg) = open_isolated_postgres(EventRetention {
+        max_age: Duration::from_secs(3600),
+        max_count: 1000,
+    })
+    .await
+    else {
+        return;
+    };
+    let store = pg.store.clone();
+    seed_pg_worker(&store).await;
+
+    let id = pg_place_ready(&store, 2, 1024).await;
+    let node = store.get_node("pg-worker").await.unwrap();
+    assert_eq!(node.vcpu_reserved, 2);
+
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let store_stop = store.clone();
+    let store_del = store.clone();
+    let id_stop = id.clone();
+    let id_del = id.clone();
+    let b_stop = barrier.clone();
+    let b_del = barrier.clone();
+    let (ra, rb) = tokio::join!(
+        async move {
+            b_stop.wait().await;
+            store_stop.stop_instance_row(&id_stop, None).await
+        },
+        async move {
+            b_del.wait().await;
+            store_del
+                .delete_instance_row(
+                    &id_del,
+                    CartonEvent::InstanceDeleted {
+                        instance_id: id_del.clone(),
+                        labels: Default::default(),
+                        at: Utc::now(),
+                    },
+                )
+                .await
+        }
+    );
+    assert!(
+        ra.is_ok() ^ rb.is_ok(),
+        "exactly one of stop/delete should win"
+    );
+
+    let node = store.get_node("pg-worker").await.unwrap();
+    assert_eq!(node.vcpu_reserved, 0);
+    assert_eq!(node.mem_mb_reserved, 0);
+
+    drop_isolated_postgres(&pg).await;
+}

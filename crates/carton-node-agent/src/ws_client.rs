@@ -7,6 +7,7 @@ use carton_node_protocol::{
 };
 use carton_provider::ProviderRegistry;
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -141,6 +142,20 @@ async fn connect_once(
 
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(30));
     heartbeat_tick.tick().await;
+    let (reply_tx, mut reply_rx) = mpsc::channel::<NodeMessage>(32);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<NodeMessage>(32);
+    for msg in handler.pending_outbound_reports().await {
+        let _ = reply_tx.send(msg).await;
+    }
+    let handler_worker = handler.clone();
+    let reply_worker = reply_tx.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = cmd_rx.recv().await {
+            for reply in handler_worker.handle_controller_message(msg).await {
+                let _ = reply_worker.send(reply).await;
+            }
+        }
+    });
 
     loop {
         tokio::select! {
@@ -154,13 +169,34 @@ async fn connect_once(
                 });
                 write.send(Message::Text(encode_message(&msg).map_err(|e| e.to_string())?.into()))
                     .await.map_err(|e| e.to_string())?;
+                for reply in handler.poll_exit_reports().await {
+                    let _ = reply_tx.send(reply).await;
+                }
+            }
+            Some(reply) = reply_rx.recv() => {
+                write
+                    .send(Message::Text(
+                        encode_message(&reply).map_err(|e| e.to_string())?.into(),
+                    ))
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             incoming = read.next() => {
                 let Some(incoming) = incoming else { break; };
                 let msg = incoming.map_err(|e| e.to_string())?;
                 if let Message::Text(text) = msg {
                     if let Ok(parsed) = parse_message(&text) {
-                        handler.handle_controller_message(parsed).await;
+                        match parsed {
+                            NodeMessage::StartInstance(_)
+                            | NodeMessage::StopInstance { .. }
+                            | NodeMessage::DeleteInstance { .. } => {
+                                let _ = cmd_tx.send(parsed).await;
+                            }
+                            NodeMessage::InstanceStatusReportAck { report_id } => {
+                                handler.on_status_report_acked(&report_id).await;
+                            }
+                            _ => {}
+                        }
                     }
                 } else if matches!(msg, Message::Close(_)) {
                     break;

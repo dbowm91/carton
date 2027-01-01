@@ -1,4 +1,5 @@
 mod agent;
+pub mod artifacts;
 mod capacity;
 mod ws_client;
 

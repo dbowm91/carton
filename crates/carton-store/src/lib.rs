@@ -11,6 +11,6 @@ pub use open::open_store;
 pub use postgres::{open_postgres, PostgresStore, SharedStore};
 pub use traits::INSTANCE_DELETED_LABEL;
 pub use traits::{
-    ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeRecord, RunRecord,
-    SessionRecord, Store, StoreError,
+    ArtifactRecord, InstanceLivePatch, InstanceRecord, InstanceWriteGuard, NodeIntentKind,
+    NodePendingCommandRow, NodeRecord, RunRecord, SessionRecord, Store, StoreError,
 };

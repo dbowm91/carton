@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use carton_wire::Endpoint;
+use carton_wire::{Endpoint, InstanceResources};
 
 /// JSON envelope on the node ↔ controller WebSocket (`type` discriminator).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +23,9 @@ pub enum NodeMessage {
         command_id: String,
     },
     InstanceStatusReport(InstanceStatusReport),
+    InstanceStatusReportAck {
+        report_id: String,
+    },
     CommandAck(CommandAck),
     Error {
         message: String,
@@ -53,15 +56,27 @@ pub struct StartInstanceCommand {
     pub instance_id: String,
     pub provider_type: String,
     pub expose_port: u16,
+    /// Rootfs artifact id (`art_…`).
+    pub artifact_id: String,
+    #[serde(default)]
+    pub kernel_artifact_id: String,
+    #[serde(default)]
+    pub resources: InstanceResources,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceStatusReport {
+    /// Correlates with `InstanceStatusReportAck` from the controller.
+    #[serde(default)]
+    pub report_id: String,
     pub instance_id: String,
     pub status: String,
     pub endpoints: Vec<Endpoint>,
     pub provider_job_id: Option<String>,
     pub message: Option<String>,
+    /// `vm_exit` for provider exit polling reports; omit for normal lifecycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

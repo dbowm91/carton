@@ -26,6 +26,13 @@ use tower_http::trace::TraceLayer;
 use crate::auth::verify_api_key;
 use crate::events::{events_sse, require_binder_auth};
 use crate::node::node_connect_ws;
+use crate::node::{
+    lifecycle::{
+        clear_starting, dispatch_delete_instance, dispatch_start_instance, dispatch_stop_instance,
+        instance_dispatched_to_node, mark_starting, new_command_id, node_id_dispatches_commands,
+    },
+    NodeInstanceIntent, QueuedIntent,
+};
 use crate::node_token::{generate_node_token, token_fingerprint, token_matches_enrolled};
 use crate::state::ControllerState;
 
@@ -281,7 +288,7 @@ async fn get_artifact(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<ArtifactResponse>, StatusCode> {
-    require_auth(State(state.clone()), &headers).await?;
+    require_operator_or_node_token(&state, &headers).await?;
     let id = ArtifactId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
     let rec = state
         .store
@@ -337,8 +344,42 @@ async fn create_instance(
         })?;
 
     let mut resp = pending;
-    resp.node_id = Some(node_id);
-    if let Ok(provider) = state.providers.get_for_spec(&body.provider) {
+    resp.node_id = Some(node_id.clone());
+    if node_id_dispatches_commands(&node_id) {
+        resp.status = InstanceStatus::Starting;
+        if state
+            .store
+            .replace_instance_guarded(
+                InstanceWriteGuard::NotStopped,
+                InstanceRecord::new(resp.clone()),
+                None,
+            )
+            .await
+            .is_err()
+        {
+            let _ = state.store.release_instance_placement(&id).await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        mark_starting(&state, &id).await;
+        match dispatch_start_instance(&state, &node_id, &id, &body).await {
+            Ok(()) => return Ok(Json(resp)),
+            Err(e) => {
+                tracing::warn!(%e, node_id = %node_id, "node start dispatch failed");
+                resp.status = InstanceStatus::Failed;
+                let _ = state
+                    .store
+                    .replace_instance_guarded(
+                        InstanceWriteGuard::NotStopped,
+                        InstanceRecord::new(resp.clone()),
+                        None,
+                    )
+                    .await;
+                let _ = state.store.release_instance_placement(&id).await;
+                clear_starting(&state, &id).await;
+                return Ok(Json(resp));
+            }
+        }
+    } else if let Ok(provider) = state.providers.get_for_spec(&body.provider) {
         if provider.validate(&body.provider).is_ok() {
             let ctx = CreateContext {
                 tenant: body.tenant.clone(),
@@ -445,7 +486,45 @@ async fn stop_instance(
         .get_instance(&id)
         .await
         .map_err(store_err_status)?;
-    teardown_provider_job(&state, &rec).await;
+    if instance_dispatched_to_node(&rec.response) {
+        let Some(node_id) = rec.response.node_id.as_ref() else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        let command_id = new_command_id();
+        if state.nodes.is_connected(node_id).await {
+            state
+                .node_commands
+                .register_dispatch(command_id.clone(), node_id, &id, NodeInstanceIntent::Stop)
+                .await;
+            if dispatch_stop_instance(&state, node_id, &id, &command_id)
+                .await
+                .is_ok()
+            {
+                state.node_commands.mark_command_sent(&command_id).await;
+            } else {
+                state.node_commands.note_dispatch_failure(&command_id).await;
+                state
+                    .node_commands
+                    .requeue_after_dispatch_failure(
+                        node_id,
+                        QueuedIntent {
+                            instance_id: id.clone(),
+                            intent: NodeInstanceIntent::Stop,
+                            command_id: command_id.clone(),
+                        },
+                    )
+                    .await;
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        } else {
+            state
+                .node_commands
+                .queue_for_offline_host(node_id, &id, NodeInstanceIntent::Stop, command_id)
+                .await;
+        }
+        return Ok(StatusCode::ACCEPTED);
+    }
+    teardown_provider_job(&state, &rec.response).await;
     state
         .store
         .stop_instance_row(&id, None)
@@ -466,8 +545,46 @@ async fn delete_instance(
         .get_instance(&id)
         .await
         .map_err(store_err_status)?;
-    let labels = rec.labels.clone();
-    teardown_provider_job(&state, &rec).await;
+    let labels = rec.response.labels.clone();
+    if instance_dispatched_to_node(&rec.response) {
+        let Some(node_id) = rec.response.node_id.as_ref() else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        let command_id = new_command_id();
+        if state.nodes.is_connected(node_id).await {
+            state
+                .node_commands
+                .register_dispatch(command_id.clone(), node_id, &id, NodeInstanceIntent::Delete)
+                .await;
+            if dispatch_delete_instance(&state, node_id, &id, &command_id)
+                .await
+                .is_ok()
+            {
+                state.node_commands.mark_command_sent(&command_id).await;
+            } else {
+                state.node_commands.note_dispatch_failure(&command_id).await;
+                state
+                    .node_commands
+                    .requeue_after_dispatch_failure(
+                        node_id,
+                        QueuedIntent {
+                            instance_id: id.clone(),
+                            intent: NodeInstanceIntent::Delete,
+                            command_id: command_id.clone(),
+                        },
+                    )
+                    .await;
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        } else {
+            state
+                .node_commands
+                .queue_for_offline_host(node_id, &id, NodeInstanceIntent::Delete, command_id)
+                .await;
+        }
+        return Ok(StatusCode::ACCEPTED);
+    }
+    teardown_provider_job(&state, &rec.response).await;
     state
         .store
         .delete_instance_row(
@@ -706,6 +823,9 @@ async fn resolve_boot_artifacts(
 }
 
 async fn teardown_provider_job(state: &ControllerState, inst: &InstanceResponse) {
+    if instance_dispatched_to_node(inst) {
+        return;
+    }
     let Some(job_id) = inst.provider_job_id.as_ref() else {
         return;
     };

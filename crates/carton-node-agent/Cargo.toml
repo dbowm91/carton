@@ -5,12 +5,15 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+carton-artifact = { workspace = true }
 carton-config = { workspace = true }
+carton-core = { workspace = true }
 carton-node-protocol = { workspace = true }
 carton-provider = { workspace = true }
 carton-provider-firecracker = { workspace = true, optional = true }
 carton-provider-process = { workspace = true, optional = true }
 carton-wire = { workspace = true }
+reqwest = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -19,6 +22,9 @@ tokio-tungstenite = { workspace = true }
 async-trait = { workspace = true }
 url = { workspace = true }
 fastrand = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

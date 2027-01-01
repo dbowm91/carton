@@ -17,6 +17,7 @@ use crate::traits::{
     SessionRecord, Store, StoreError, INSTANCE_DELETED_LABEL,
 };
 use carton_wire::{CreateInstanceRequest, InstanceStatus};
+use chrono::{DateTime, Utc};
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
@@ -26,6 +27,8 @@ pub struct InMemoryStore {
     runs: RwLock<HashMap<String, RunRecord>>,
     sessions: RwLock<HashMap<String, SessionRecord>>,
     nodes: RwLock<HashMap<String, NodeRecord>>,
+    node_pending: RwLock<HashMap<String, crate::traits::NodePendingCommandRow>>,
+    instance_starting: RwLock<HashMap<String, DateTime<Utc>>>,
     events: RwLock<Vec<StoredEvent>>,
     next_event_id: AtomicU64,
     event_tx: broadcast::Sender<StoredEvent>,
@@ -47,6 +50,8 @@ impl InMemoryStore {
             runs: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             nodes: RwLock::new(HashMap::new()),
+            node_pending: RwLock::new(HashMap::new()),
+            instance_starting: RwLock::new(HashMap::new()),
             events: RwLock::new(Vec::new()),
             next_event_id: AtomicU64::new(0),
             event_tx,
@@ -84,6 +89,16 @@ impl InMemoryStore {
         match guard {
             InstanceWriteGuard::NotStopped => *status != InstanceStatus::Stopped,
             InstanceWriteGuard::StatusReady => *status == InstanceStatus::Ready,
+            InstanceWriteGuard::ReportReady => matches!(
+                status,
+                InstanceStatus::Pending
+                    | InstanceStatus::Scheduling
+                    | InstanceStatus::Starting
+                    | InstanceStatus::Ready
+            ),
+            InstanceWriteGuard::ReportFailed => {
+                !matches!(status, InstanceStatus::Stopped | InstanceStatus::Failed)
+            }
         }
     }
 
@@ -503,6 +518,75 @@ impl Store for InMemoryStore {
             .read()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(guard.values().cloned().collect())
+    }
+
+    async fn upsert_node_pending_command(
+        &self,
+        row: &crate::traits::NodePendingCommandRow,
+    ) -> Result<(), StoreError> {
+        self.node_pending
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?
+            .insert(row.command_id.clone(), row.clone());
+        Ok(())
+    }
+
+    async fn delete_node_pending_command(&self, command_id: &str) -> Result<(), StoreError> {
+        self.node_pending
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?
+            .remove(command_id);
+        Ok(())
+    }
+
+    async fn list_node_pending_commands_for_host(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<crate::traits::NodePendingCommandRow>, StoreError> {
+        let guard = self
+            .node_pending
+            .read()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(guard
+            .values()
+            .filter(|r| r.host_id == host_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn mark_instance_starting(
+        &self,
+        instance_id: &InstanceId,
+        at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.instance_starting
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?
+            .insert(instance_id.as_str().to_string(), at);
+        Ok(())
+    }
+
+    async fn clear_instance_starting(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
+        self.instance_starting
+            .write()
+            .map_err(|e| StoreError::Internal(e.to_string()))?
+            .remove(instance_id.as_str());
+        Ok(())
+    }
+
+    async fn list_instance_starting_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<(InstanceId, DateTime<Utc>)>, StoreError> {
+        let guard = self
+            .instance_starting
+            .read()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(guard
+            .iter()
+            .filter(|(_, at)| **at < before)
+            .filter_map(|(id, at)| InstanceId::parse(id).map(|parsed| (parsed, *at)))
+            .collect())
     }
 
     async fn append_event(&self, event: CartonEvent) -> Result<StoredEvent, StoreError> {
