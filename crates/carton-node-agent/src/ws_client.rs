@@ -97,7 +97,7 @@ pub async fn run_connect_loop(
     }
 }
 
-async fn connect_once(
+pub async fn connect_once(
     cfg: &NodeConfig,
     token: &str,
     url: &str,
