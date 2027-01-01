@@ -152,10 +152,6 @@ async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
             }
             NodeMessage::InstanceStatusReport(report) => {
                 state.nodes.touch(&host_id, session_id).await;
-                let lock =
-                    crate::node::lifecycle::instance_lifecycle_mutex(&state, &report.instance_id)
-                        .await;
-                let _guard = lock.lock().await;
                 match crate::node::lifecycle::apply_instance_status_report(
                     &state, &host_id, &report,
                 )
