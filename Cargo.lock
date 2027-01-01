@@ -435,8 +435,11 @@ name = "carton-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "carton-cli",
+ "carton-wire",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 

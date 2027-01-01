@@ -52,7 +52,10 @@ pub async fn execute(action: PlannedAction, config_path: Option<&str>) -> AppRes
             provider,
         } => session_start(repo_url, tenant, provider).await,
         PlannedAction::McpServe => {
-            carton_mcp::run_stdio_skeleton().map_err(|e| AppError::Internal(e.to_string()))
+            let config = carton_mcp::McpServerConfig::from_env();
+            carton_mcp::run_stdio(&config)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))
         }
         PlannedAction::ServeController | PlannedAction::ServeNode | PlannedAction::ServeBinder => {
             Err(AppError::Internal(
