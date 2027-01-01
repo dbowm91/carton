@@ -1,6 +1,6 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
 use carton_config::RuntimeSection;
 use carton_wire::{Endpoint, EndpointScope};
@@ -170,6 +170,11 @@ pub fn spawn_vm(
     })
 }
 
+/// Non-blocking child poll. `Ok(None)` means still running; `Err` is not treated as running.
+pub fn child_exit_status(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+    child.try_wait()
+}
+
 pub fn teardown_vm(
     runtime: &RuntimeSection,
     ip_pool: &IpPool,
@@ -291,6 +296,14 @@ mod tests {
         assert!(!vm_dir.exists());
         let again = pool.allocate().unwrap();
         assert_eq!(again, ip);
+    }
+
+    #[test]
+    fn child_exit_status_detects_finished_process() {
+        let mut child = Command::new("false").spawn().expect("false");
+        assert_eq!(child_exit_status(&mut child).unwrap(), None);
+        let _ = child.wait();
+        assert!(child_exit_status(&mut child).unwrap().is_some());
     }
 
     #[test]

@@ -37,6 +37,7 @@ use_jailer = true
 firecracker_bin = "/usr/bin/firecracker"
 jailer_bin = "/usr/bin/jailer"
 jailer_chroot_base = "/srv/jailer"
+jailer_uid = 1000
 jailer_gid = 1000
 
 [events]

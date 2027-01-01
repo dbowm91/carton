@@ -138,6 +138,7 @@ debug = "line-tables-only"
 incremental = false
 
 [dev-dependencies]
+async-trait = { workspace = true }
 futures-util = { workspace = true }
 carton = { path = ".", default-features = false, features = ["dev-process", "local-firecracker"] }
 carton-provider-firecracker = { workspace = true }
@@ -197,6 +198,10 @@ path = "tests/node_agent_artifacts.rs"
 [[test]]
 name = "node_lifecycle_regressions"
 path = "tests/node_lifecycle_regressions.rs"
+
+[[test]]
+name = "node_status_report_ws_redelivery"
+path = "tests/node_status_report_ws_redelivery.rs"
 
 [[test]]
 name = "controller_postgres_roundtrip"

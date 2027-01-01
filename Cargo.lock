@@ -272,6 +272,7 @@ name = "carton"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "carton",
  "carton-binder",

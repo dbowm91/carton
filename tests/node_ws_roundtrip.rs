@@ -5,10 +5,15 @@ use std::time::Duration;
 
 use carton_config::{NodeWsSection, RuntimeSection};
 use carton_controller_api::{build_router, ControllerState, SharedObjectStorage};
-use carton_node_protocol::{encode_message, parse_message, NodeMessage, RegisterNode};
+use carton_core::InstanceId;
+use carton_node_protocol::{
+    encode_message, parse_message, InstanceStatusReport, NodeMessage, RegisterNode,
+};
 use carton_object_store::FileObjectStorage;
 use carton_provider::ProviderRegistry;
+use carton_store::InstanceRecord;
 use carton_store::{InMemoryStore, SharedStore};
+use carton_wire::{InstanceResponse, InstanceStatus};
 use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -112,6 +117,103 @@ async fn node_registers_over_websocket_and_appears_in_list() {
     assert_eq!(nodes[0].host_id, "origin-test");
     assert!(nodes[0].connected);
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn websocket_applies_instance_status_report() {
+    let (_dir, state) = test_state();
+    let store = state.store.clone();
+    let app = build_router(state);
+    let (addr, server) = serve(app).await;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let token = enroll(&client, &base, "worker-a").await;
+    let id = InstanceId::new_random();
+    store
+        .insert_instance(InstanceRecord::new(InstanceResponse {
+            id: id.clone(),
+            tenant: "t1".into(),
+            node_id: Some("worker-a".into()),
+            status: InstanceStatus::Starting,
+            live: false,
+            endpoints: vec![],
+            health: None,
+            labels: Default::default(),
+            provider_job_id: None,
+        }))
+        .await
+        .unwrap();
+    let report = NodeMessage::InstanceStatusReport(InstanceStatusReport {
+        report_id: "r1".into(),
+        instance_id: id.as_str().to_string(),
+        status: "ready".into(),
+        endpoints: vec![],
+        provider_job_id: Some("job".into()),
+        message: None,
+        report_kind: None,
+    });
+    let ws_url = format!("ws://{addr}/v1/node/connect");
+    let (ws, _) = connect_async(&ws_url).await.unwrap();
+    let (mut write, mut read) = ws.split();
+    let register = NodeMessage::Register(RegisterNode {
+        host_id: "worker-a".into(),
+        token,
+        kvm: false,
+        vcpu_free: 4,
+        mem_mb_free: 8192,
+        instances_running: 0,
+    });
+    write
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            encode_message(&register).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let ack_text = tokio::time::timeout(Duration::from_secs(5), read.next())
+        .await
+        .expect("timeout")
+        .expect("stream")
+        .expect("ok");
+    let ack = match ack_text {
+        tokio_tungstenite::tungstenite::Message::Text(t) => parse_message(&t).unwrap(),
+        _ => panic!("expected ack"),
+    };
+    assert!(matches!(
+        ack,
+        NodeMessage::RegisterAck {
+            ok: true,
+            error: None
+        }
+    ));
+    write
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            encode_message(&report).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if store.get_instance(&id).await.unwrap().status == InstanceStatus::Ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        store.get_instance(&id).await.unwrap().status,
+        InstanceStatus::Ready
+    );
+    let reply = tokio::time::timeout(Duration::from_secs(5), read.next())
+        .await
+        .expect("reply timeout")
+        .expect("stream")
+        .expect("ok");
+    match reply {
+        tokio_tungstenite::tungstenite::Message::Text(t) => assert!(matches!(
+            parse_message(&t).unwrap(),
+            NodeMessage::InstanceStatusReportAck { .. }
+        )),
+        _ => panic!("expected report ack"),
+    }
     server.abort();
 }
 

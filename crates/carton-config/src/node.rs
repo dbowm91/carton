@@ -43,7 +43,7 @@ pub struct NodeProviderSection {
     pub jailer_bin: String,
     #[serde(default = "default_jailer_chroot")]
     pub jailer_chroot_base: String,
-    #[serde(default)]
+    #[serde(default = "default_jailer_uid")]
     pub jailer_uid: u32,
     #[serde(default = "default_jailer_gid")]
     pub jailer_gid: u32,
@@ -119,7 +119,7 @@ impl Default for NodeProviderSection {
             firecracker_bin: default_firecracker_bin(),
             jailer_bin: default_jailer_bin(),
             jailer_chroot_base: default_jailer_chroot(),
-            jailer_uid: 0,
+            jailer_uid: default_jailer_uid(),
             jailer_gid: default_jailer_gid(),
         }
     }
@@ -139,6 +139,17 @@ impl NodeConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.host_id.is_empty() {
             return Err(ConfigError::Validation("host_id must be set".into()));
+        }
+        let jailer = self.provider.use_jailer && !self.provider.plain_firecracker;
+        if jailer && self.provider.jailer_uid == 0 {
+            return Err(ConfigError::Validation(
+                "provider.jailer_uid must be non-zero when use_jailer is enabled".into(),
+            ));
+        }
+        if jailer && self.provider.jailer_gid == 0 {
+            return Err(ConfigError::Validation(
+                "provider.jailer_gid must be non-zero when use_jailer is enabled".into(),
+            ));
         }
         Ok(())
     }
@@ -182,6 +193,9 @@ fn default_jailer_bin() -> String {
 }
 fn default_jailer_chroot() -> String {
     "/srv/jailer".to_string()
+}
+fn default_jailer_uid() -> u32 {
+    1000
 }
 fn default_jailer_gid() -> u32 {
     1000
