@@ -42,6 +42,8 @@ of its guests or recovery reservations remain. The provider's existing ownership
 checks still apply; configuring a different state directory does not move existing
 VMs or clean up old reservations.
 
+The provider prepares exclusive per-VM kernel and root filesystem copies before starting the jailer. The kernel copy is owned by the configured jail UID/GID with mode `0400`; the writable root filesystem copy uses mode `0600`. The verified artifact cache keeps its original owner, permissions and bytes. Failure to create or set the owner of a private copy stops creation before host networking is acquired.
+
 Firecracker API sockets live under the jailer chroot (`jailer_chroot_base`); the provider connects on the host at `/srv/jailer/firecracker/<id>/root/run/firecracker.socket`.
 
 When a guest exits unexpectedly, `local-firecracker` `Provider::status` detects the exited child and reports failure. Host cleanup is attempted only for verified reservations; refused or incomplete cleanup is reported as a failure, not successful teardown. See [reservation and teardown limitations](../../architecture/provider_plugin.md#local-firecracker-reservation-and-teardown) before upgrading or recovering interrupted instances.

@@ -1,0 +1,41 @@
+name: Jail boot artifact ownership qualification
+on:
+  pull_request:
+    paths:
+      - crates/carton-provider-firecracker/**
+      - .github/workflows/jail-boot-ownership.yml
+permissions:
+  contents: read
+jobs:
+  ownership:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: "1.89.0"
+          components: clippy
+      - name: Unprivileged provider and ownership tests
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          cargo test --locked --profile ci -p carton-provider-firecracker --lib
+          cargo clippy --locked -p carton-provider-firecracker --all-targets -- -D warnings
+      - name: Qualify distinct jail owner on this disposable runner
+        run: |
+          set -euo pipefail
+          BINARY="$(cargo test --locked --profile ci -p carton-provider-firecracker --lib --no-run --message-format=json | python3 -c '
+          import json, sys
+          paths = [e["executable"] for e in map(json.loads, sys.stdin)
+              if e.get("reason") == "compiler-artifact" and e.get("executable")
+              and e["target"]["name"] == "carton_provider_firecracker" and e["profile"]["test"]]
+          assert len(paths) == 1
+          print(paths[0])
+          ')"
+          case "$BINARY" in "$GITHUB_WORKSPACE"/target/ci/deps/carton_provider_firecracker-*) ;; *) exit 1;; esac
+          test -x "$BINARY"
+          sudo -n env -i PATH=/usr/bin:/bin HOME=/nonexistent TMPDIR=/tmp "$BINARY" \
+            --ignored --exact vm::tests::distinct_jail_owner_can_read_kernel_and_write_only_private_rootfs --test-threads=1
