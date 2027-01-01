@@ -2,7 +2,8 @@ use std::fmt;
 use std::time::Duration;
 
 use carton_wire::{
-    CreateInstanceRequest, CreateSessionRequest, InstanceResponse, InstanceStatus, SessionResponse,
+    CreateInstanceRequest, CreateRunRequest, CreateSessionRequest, InstanceResponse,
+    InstanceStatus, RunResponse, RunStatus, SessionResponse,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -229,6 +230,70 @@ impl CartonApiClient {
     ) -> Result<SessionResponse, ClientError> {
         self.post_json("create session", "/v1/sessions", request)
             .await
+    }
+
+    /// DELETE an instance. The controller answers `204 No Content` for
+    /// locally-created instances and `202 Accepted` when the delete was
+    /// dispatched to a node, so any 2xx without a JSON body is success.
+    pub async fn delete_instance(&self, instance_id: &str) -> Result<(), ClientError> {
+        let operation = "delete instance";
+        let resp = self
+            .http
+            .delete(self.url(&format!("/v1/instances/{instance_id}")))
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|e| ClientError::Transport {
+                operation,
+                message: e.to_string(),
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::Http {
+                operation,
+                status: status.as_u16(),
+                body: truncate_body(body),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn create_run(&self, request: &CreateRunRequest) -> Result<RunResponse, ClientError> {
+        self.post_json("create run", "/v1/runs", request).await
+    }
+
+    pub async fn get_run(&self, run_id: &str) -> Result<RunResponse, ClientError> {
+        self.get_json("get run", &format!("/v1/runs/{run_id}"))
+            .await
+    }
+
+    /// Poll until the run reaches a terminal state (`succeeded`, `failed`,
+    /// or `expired`) or `timeout` elapses.
+    pub async fn wait_for_run_terminal(
+        &self,
+        run_id: &str,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<RunResponse, ClientError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let current = self.get_run(run_id).await?;
+            match current.status {
+                RunStatus::Succeeded | RunStatus::Failed | RunStatus::Expired => {
+                    return Ok(current)
+                }
+                RunStatus::Pending | RunStatus::Running => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(ClientError::WaitTimeout {
+                            instance_id: run_id.to_string(),
+                            last_status: format!("{:?}", current.status),
+                        });
+                    }
+                    tokio::time::sleep(poll_interval).await;
+                }
+            }
+        }
     }
 }
 

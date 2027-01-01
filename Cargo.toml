@@ -162,6 +162,7 @@ tempfile = "3"
 wiremock = "0.6"
 carton-binder = { workspace = true }
 carton-cli = { workspace = true }
+carton-mcp = { workspace = true }
 carton-synvoid = { workspace = true }
 carton-events = { workspace = true }
 carton-core = { workspace = true }
@@ -217,3 +218,7 @@ path = "tests/binder_synvoid_mock.rs"
 [[test]]
 name = "cli_api_client_roundtrip"
 path = "tests/cli_api_client_roundtrip.rs"
+
+[[test]]
+name = "mcp_stdio_roundtrip"
+path = "tests/mcp_stdio_roundtrip.rs"

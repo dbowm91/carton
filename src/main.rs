@@ -1,14 +1,21 @@
 use carton::commands::{execute, plan, runtime_launch};
-use carton_cli::CartonCli;
+use carton_cli::{CartonCli, Commands};
 use clap::Parser;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
     let cli = CartonCli::parse();
+    // `mcp-serve` stdout is the JSON-RPC channel: logs must go to stderr.
+    if matches!(cli.command, Commands::McpServe) {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
+    }
     let config_path = cli.config_path.clone();
     let configtest = cli.configtest;
 
