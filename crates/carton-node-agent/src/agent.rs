@@ -533,16 +533,12 @@ mod tests {
         );
         let handler: Arc<dyn NodeCommandHandler> = Arc::new(agent.clone());
         let pending = handler.pending_outbound_reports().await;
-        assert_eq!(
-            pending.len(),
-            2,
-            "reports stay queued when socket write fails"
-        );
+        assert_eq!(pending.len(), 2);
         let replay = handler.pending_outbound_reports().await;
         assert_eq!(
             replay.len(),
             2,
-            "reconnect flush replays the same pending reports"
+            "pending map retains reports until controller ack"
         );
         handler.on_status_report_acked("status-rid").await;
         assert_eq!(handler.pending_outbound_reports().await.len(), 1);
