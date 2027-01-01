@@ -7,7 +7,7 @@ Run the node agent and Firecracker workloads as root (or with capabilities for `
 - `/dev/kvm` readable by the service user (e.g. `sugarwookie` in `kvm` group on lab hosts).
 - Bridge `carton0` with gateway `10.42.0.1/16` on the node; enable IPv4 forwarding and NAT for guest egress (`10.42.0.0/16`).
 - Firecracker and jailer binaries pinned (e.g. `/usr/bin/firecracker`, `/usr/bin/jailer`).
-- Artifact cache directory (`network.artifact_cache_dir`) and runtime state (`/var/lib/carton/runtime`).
+- Artifact cache directory (`network.artifact_cache_dir`) and runtime state (`provider.state_dir`, default `/var/lib/carton/runtime`).
 
 ## `carton-node.service` (example)
 
@@ -33,6 +33,14 @@ WantedBy=multi-user.target
 Jailer is selected via `node.toml` (`provider.use_jailer = true`). Set `provider.jailer_uid` and `provider.jailer_gid` to a dedicated unprivileged account (defaults `1000` / `1000`; create a `carton` system user on the host with matching ids). The node agent itself still runs as root (or a privileged user) so it can configure taps, NAT, and jailer chroots; only the Firecracker process inside the jail drops privileges.
 
 **Upgrade note:** Carton now rejects `jailer_uid = 0` and `jailer_gid = 0` when jailer mode is enabled. Labs that previously ran Firecracker as root inside the jail must set non-zero ids (or enable `plain_firecracker` for dev-only) before `serve-node` / `serve-controller` will start.
+
+Set `provider.state_dir` in `node.toml` to a dedicated canonical absolute directory
+for the node agent's IP lease file and VM/TAP reservations. The default remains
+`/var/lib/carton/runtime` when omitted. Use only trusted operator-owned ancestors,
+and do not share this directory between active providers or change it while any
+of its guests or recovery reservations remain. The provider's existing ownership
+checks still apply; configuring a different state directory does not move existing
+VMs or clean up old reservations.
 
 Firecracker API sockets live under the jailer chroot (`jailer_chroot_base`); the provider connects on the host at `/srv/jailer/firecracker/<id>/root/run/firecracker.socket`.
 

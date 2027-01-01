@@ -357,6 +357,69 @@ mod tests {
     }
 
     #[test]
+    fn node_config_routes_leases_and_reservations_to_owned_state_root() {
+        use crate::ownership::SpawnReservation;
+        use std::fs;
+
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join("node-state");
+        let jailer = dir.path().join("jailer");
+        let exe = dir.path().join("firecracker");
+        // Reservation validation checks only the canonical executable basename;
+        // this fixture never spawns a VMM or creates a host interface.
+        fs::write(&exe, b"not executable").unwrap();
+        let toml = format!(
+            r#"[provider]
+state_dir = {:?}
+jailer_chroot_base = {:?}
+firecracker_bin = {:?}
+[network]
+bridge_name = "lab0"
+overlay_cidr = "10.42.250.0/24"
+"#,
+            state.to_str().unwrap(),
+            jailer.to_str().unwrap(),
+            exe.to_str().unwrap(),
+        );
+        let node = carton_config::load_node_toml(toml.as_bytes()).unwrap();
+        let runtime = RuntimeSection::from_node(&node);
+        assert_eq!(runtime.state_dir, state);
+        fs::create_dir(&state).unwrap();
+        let lease_file = state.join("ip-leases.json");
+
+        // The real provider constructor must consult this selected lease file
+        // and report a corrupt one, not fall back to a default state directory.
+        fs::write(&lease_file, b"corrupt").unwrap();
+        let error = FirecrackerProvider::try_new(runtime.clone()).unwrap_err();
+        assert!(error.to_string().contains(lease_file.to_str().unwrap()));
+        fs::remove_file(&lease_file).unwrap();
+        let provider = FirecrackerProvider::try_new(runtime.clone()).unwrap();
+        let ip = provider.ip_pool.allocate().unwrap();
+        assert_eq!(ip.to_string(), "10.42.250.16");
+        let (reservation, jail_id, tap) =
+            SpawnReservation::acquire(&runtime, "nodefixture").unwrap();
+        reservation.bind_lease(ip).unwrap();
+        assert_eq!(reservation.vm_dir, state.join("vms").join(&jail_id));
+        assert_eq!(reservation.tap_claim, state.join("taps").join(&tap));
+        assert_eq!(
+            reservation.jail_dir,
+            Some(jailer.join("firecracker").join(&jail_id))
+        );
+        assert!(lease_file.is_file());
+        assert!(SpawnReservation::acquire(&runtime, "nodefixture").is_err());
+
+        let verified = SpawnReservation::verify_existing(&runtime, &tap, &jail_id, ip).unwrap();
+        provider.ip_pool.release(ip).unwrap();
+        verified.clean_dirs().unwrap();
+        assert!(!reservation.vm_dir.exists());
+        assert!(!reservation.tap_claim.exists());
+        assert!(!reservation.jail_dir.unwrap().exists());
+        let leases: serde_json::Value =
+            serde_json::from_slice(&fs::read(lease_file).unwrap()).unwrap();
+        assert_eq!(leases["leases"], serde_json::json!([]));
+    }
+
+    #[test]
     fn delete_unknown_job_errors() {
         let dir = TempDir::new().unwrap();
         let runtime = RuntimeSection {
