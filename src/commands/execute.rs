@@ -1,31 +1,56 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
+use carton_cli::{export_openapi_json, CartonApiClient, ClientError, DEFAULT_POLL_INTERVAL};
 use carton_config::{load_binder_toml, load_controller_toml, load_node_toml};
 use carton_core::{AppError, AppResult};
+use carton_wire::{
+    CreateInstanceRequest, CreateSessionRequest, InstanceNetwork, InstanceStatus, ProviderRef,
+};
 
 use crate::commands::plan::PlannedAction;
 
-pub fn execute(action: PlannedAction, config_path: Option<&str>) -> AppResult<()> {
+pub async fn execute(action: PlannedAction, config_path: Option<&str>) -> AppResult<()> {
     match action {
         PlannedAction::ConfigTest { role } => configtest(role, config_path),
         PlannedAction::ExportOpenapi => {
-            println!(
-                "{{\"openapi\":\"3.1.0\",\"info\":{{\"title\":\"Carton\",\"version\":\"0.1.0\"}}}}"
-            );
+            let doc = export_openapi_json().map_err(AppError::Internal)?;
+            println!("{doc}");
             Ok(())
         }
-        PlannedAction::Deploy { provider } => {
-            println!(
-                "deploy stub (P0): would create instance with provider {:?}",
-                provider.unwrap_or_else(|| "process-local".into())
-            );
-            Ok(())
+        PlannedAction::Deploy {
+            provider,
+            name,
+            tenant,
+            artifact_id,
+            kernel_artifact_id,
+            expose_port,
+            wait_ready,
+            wait_timeout_secs,
+        } => {
+            let request = CreateInstanceRequest {
+                name,
+                tenant,
+                artifact_id,
+                kernel_artifact_id,
+                resources: Default::default(),
+                network: InstanceNetwork { expose_port },
+                env: BTreeMap::new(),
+                provider: ProviderRef {
+                    provider_type: provider,
+                    preferences: serde_json::Value::Null,
+                },
+                labels: BTreeMap::new(),
+            };
+            deploy(&request, wait_ready, Duration::from_secs(wait_timeout_secs)).await
         }
-        PlannedAction::SessionStart { repo_url } => {
-            println!("session start stub for repo {repo_url}");
-            Ok(())
-        }
+        PlannedAction::SessionStart {
+            repo_url,
+            tenant,
+            provider,
+        } => session_start(repo_url, tenant, provider).await,
         PlannedAction::McpServe => {
             carton_mcp::run_stdio_skeleton().map_err(|e| AppError::Internal(e.to_string()))
         }
@@ -35,6 +60,73 @@ pub fn execute(action: PlannedAction, config_path: Option<&str>) -> AppResult<()
             ))
         }
     }
+}
+
+fn client() -> AppResult<CartonApiClient> {
+    CartonApiClient::from_env().map_err(|e| match e {
+        ClientError::MissingApiKey => AppError::Config(e.to_string()),
+        other => AppError::Internal(other.to_string()),
+    })
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> AppResult<()> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| AppError::Internal(format!("response could not be serialized: {e}")))?;
+    println!("{text}");
+    Ok(())
+}
+
+async fn deploy(
+    request: &CreateInstanceRequest,
+    wait_ready: bool,
+    wait_timeout: Duration,
+) -> AppResult<()> {
+    let client = client()?;
+    let created = client
+        .create_instance(request)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    if !wait_ready {
+        return print_json(&created);
+    }
+    let instance_id = created.id.as_str().to_string();
+    let final_state = client
+        .wait_for_instance_terminal(&instance_id, wait_timeout, DEFAULT_POLL_INTERVAL)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    print_json(&final_state)?;
+    match final_state.status {
+        InstanceStatus::Ready => Ok(()),
+        InstanceStatus::Failed | InstanceStatus::Stopped => Err(AppError::Internal(format!(
+            "instance {instance_id} ended in status {:?} instead of ready",
+            final_state.status
+        ))),
+        other => Err(AppError::Internal(format!(
+            "instance {instance_id} ended in unexpected status {other:?}"
+        ))),
+    }
+}
+
+async fn session_start(repo_url: String, tenant: String, provider: String) -> AppResult<()> {
+    let request = CreateSessionRequest {
+        tenant,
+        repo_url,
+        base_branch: String::new(),
+        resources: Default::default(),
+        provider: ProviderRef {
+            provider_type: provider,
+            preferences: serde_json::Value::Null,
+        },
+        labels: BTreeMap::new(),
+        idle_timeout_seconds: 900,
+        max_duration_seconds: 86_400,
+    };
+    let client = client()?;
+    let session = client
+        .create_session(&request)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    print_json(&session)
 }
 
 fn configtest(role: String, config_path: Option<&str>) -> AppResult<()> {

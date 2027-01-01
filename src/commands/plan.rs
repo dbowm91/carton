@@ -3,14 +3,29 @@ use carton_core::AppResult;
 
 #[derive(Debug)]
 pub enum PlannedAction {
-    ConfigTest { role: String },
+    ConfigTest {
+        role: String,
+    },
     ServeController,
     ServeNode,
     ServeBinder,
     McpServe,
     ExportOpenapi,
-    Deploy { provider: Option<String> },
-    SessionStart { repo_url: String },
+    Deploy {
+        provider: String,
+        name: String,
+        tenant: String,
+        artifact_id: String,
+        kernel_artifact_id: String,
+        expose_port: u16,
+        wait_ready: bool,
+        wait_timeout_secs: u64,
+    },
+    SessionStart {
+        repo_url: String,
+        tenant: String,
+        provider: String,
+    },
 }
 
 pub fn plan(cli: CartonCli) -> AppResult<PlannedAction> {
@@ -30,11 +45,35 @@ pub fn plan(cli: CartonCli) -> AppResult<PlannedAction> {
         Commands::ServeBinder => Ok(PlannedAction::ServeBinder),
         Commands::McpServe => Ok(PlannedAction::McpServe),
         Commands::ExportOpenapi => Ok(PlannedAction::ExportOpenapi),
-        Commands::Deploy { provider } => Ok(PlannedAction::Deploy { provider }),
+        Commands::Deploy {
+            provider,
+            name,
+            tenant,
+            artifact_id,
+            kernel_artifact_id,
+            expose_port,
+            wait_ready,
+            wait_timeout_secs,
+        } => Ok(PlannedAction::Deploy {
+            provider,
+            name,
+            tenant,
+            artifact_id,
+            kernel_artifact_id,
+            expose_port,
+            wait_ready,
+            wait_timeout_secs,
+        }),
         Commands::Session(session) => match session {
-            carton_cli::SessionCommands::Start { repo_url } => {
-                Ok(PlannedAction::SessionStart { repo_url })
-            }
+            carton_cli::SessionCommands::Start {
+                repo_url,
+                tenant,
+                provider,
+            } => Ok(PlannedAction::SessionStart {
+                repo_url,
+                tenant,
+                provider,
+            }),
         },
     }
 }

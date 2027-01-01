@@ -15,7 +15,7 @@ async fn main() {
     let result = async {
         let action = plan::plan(cli)?;
         if configtest {
-            return execute::execute(action, config_path.as_deref());
+            return execute::execute(action, config_path.as_deref()).await;
         }
         match action {
             plan::PlannedAction::ServeController
@@ -23,7 +23,7 @@ async fn main() {
             | plan::PlannedAction::ServeBinder => {
                 runtime_launch::launch(action, config_path.as_deref()).await
             }
-            other => execute::execute(other, config_path.as_deref()),
+            other => execute::execute(other, config_path.as_deref()).await,
         }
     }
     .await;
