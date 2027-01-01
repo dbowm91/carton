@@ -341,6 +341,12 @@ pub async fn apply_instance_status_report(
     let id = InstanceId::parse(&report.instance_id)
         .ok_or_else(|| format!("invalid instance id {}", report.instance_id))?;
     let status = parse_report_status(&report.status)?;
+    // Hold the per-instance lock for the whole read-check-write sequence so
+    // the status guards below evaluate against current state, not a record
+    // read before a concurrent lifecycle transition. Acquired once here;
+    // branches below must not re-acquire it (tokio Mutex is not reentrant).
+    let lock = instance_lifecycle_mutex(state, id.as_str()).await;
+    let _guard = lock.lock().await;
     let rec = state
         .store
         .get_instance(&id)
@@ -377,8 +383,6 @@ pub async fn apply_instance_status_report(
                 report.instance_id
             ));
         }
-        let lock = instance_lifecycle_mutex(state, report.instance_id.as_str()).await;
-        let _guard = lock.lock().await;
         let mut resp = rec.response;
         resp.status = InstanceStatus::Failed;
         resp.endpoints = report.endpoints.clone();
@@ -398,13 +402,6 @@ pub async fn apply_instance_status_report(
     }
 
     if status == InstanceStatus::Ready {
-        let lock = instance_lifecycle_mutex(state, report.instance_id.as_str()).await;
-        let _guard = lock.lock().await;
-        let rec = state
-            .store
-            .get_instance(&id)
-            .await
-            .map_err(|e| e.to_string())?;
         if matches!(
             rec.response.status,
             InstanceStatus::Failed | InstanceStatus::Stopped

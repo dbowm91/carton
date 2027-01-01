@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use carton_config::NodeConfig;
 use carton_config::{NodeWsSection, RuntimeSection};
-use carton_controller_api::node::lifecycle::apply_instance_status_report;
+use carton_controller_api::node::lifecycle::{
+    apply_instance_status_report, instance_lifecycle_mutex,
+};
 use carton_controller_api::{ControllerState, SharedObjectStorage};
 use carton_core::InstanceId;
 use carton_node_agent::{NodeAgent, NodeCommandHandler};
@@ -289,4 +291,94 @@ async fn failed_report_rejected_for_ready_instance() {
     .await
     .unwrap_err();
     assert!(err.contains("refusing failed report"));
+}
+
+async fn failed_report_queued_then_status_shifts(
+    shifted: InstanceStatus,
+) -> (Result<(), String>, InstanceStatus) {
+    let store: SharedStore = Arc::new(InMemoryStore::default());
+    let dir = TempDir::new().unwrap();
+    let state = ControllerState::new(
+        store.clone(),
+        Arc::new(FileObjectStorage::open(dir.path()).unwrap()) as SharedObjectStorage,
+        Arc::new(ProviderRegistry::new()),
+        "k".into(),
+        "b".into(),
+        true,
+        true,
+        20,
+        RuntimeSection::default(),
+        NodeWsSection::default(),
+    );
+    let id = InstanceId::new_random();
+    store
+        .insert_instance(InstanceRecord::new(InstanceResponse {
+            id: id.clone(),
+            tenant: "t".into(),
+            node_id: Some("worker-a".into()),
+            status: InstanceStatus::Starting,
+            live: false,
+            endpoints: vec![],
+            health: None,
+            labels: Default::default(),
+            provider_job_id: Some("job".into()),
+        }))
+        .await
+        .unwrap();
+
+    // Hold the per-instance lock so the failed report queues on it before it
+    // can evaluate its guards.
+    let lock = instance_lifecycle_mutex(&state, id.as_str()).await;
+    let held = lock.lock().await;
+    let report_state = state.clone();
+    let report_id = id.clone();
+    let task = tokio::spawn(async move {
+        apply_instance_status_report(
+            &report_state,
+            "worker-a",
+            &InstanceStatusReport {
+                report_id: String::new(),
+                instance_id: report_id.as_str().to_string(),
+                status: "failed".into(),
+                endpoints: vec![],
+                provider_job_id: None,
+                message: Some("late start error".into()),
+                report_kind: None,
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !task.is_finished(),
+        "failed report should be queued on the lock"
+    );
+
+    // The instance transitions while the failed report is waiting.
+    let mut rec = store.get_instance(&id).await.unwrap();
+    rec.response.status = shifted.clone();
+    store.update_instance(rec).await.unwrap();
+    drop(held);
+
+    let result = task.await.unwrap();
+    let final_status = store.get_instance(&id).await.unwrap().response.status;
+    (result, final_status)
+}
+
+#[tokio::test]
+async fn failed_report_refuses_ready_reached_while_queued() {
+    let (result, final_status) =
+        failed_report_queued_then_status_shifts(InstanceStatus::Ready).await;
+    let err = result.expect_err("failed report must refuse a now-ready instance");
+    assert!(err.contains("refusing failed report"), "got: {err}");
+    assert_eq!(final_status, InstanceStatus::Ready);
+}
+
+#[tokio::test]
+async fn failed_report_refuses_stopped_reached_while_queued() {
+    let (result, final_status) =
+        failed_report_queued_then_status_shifts(InstanceStatus::Stopped).await;
+    let err = result.expect_err("failed report must refuse a now-stopped instance");
+    assert!(err.contains("cannot fail a stopped instance"), "got: {err}");
+    assert_eq!(final_status, InstanceStatus::Stopped);
 }
