@@ -112,7 +112,10 @@ impl IpPool {
     pub fn release(&self, addr: Ipv4Addr) -> Result<(), IpamError> {
         let mut guard = self.inner.lock().expect("ipam lock");
         if guard.remove(&addr) {
-            self.persist(&guard)?;
+            if let Err(err) = self.persist(&guard) {
+                guard.insert(addr);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -158,6 +161,19 @@ mod tests {
         let b = pool2.allocate().unwrap();
         assert_ne!(a, b);
         pool2.release(a).unwrap();
+    }
+
+    #[test]
+    fn failed_release_retains_lease_in_memory() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("leases.json");
+        let pool = IpPool::open("10.42.0.0/24", &path).unwrap();
+        let first = pool.allocate().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(pool.release(first).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        assert_ne!(pool.allocate().unwrap(), first);
     }
 
     #[test]

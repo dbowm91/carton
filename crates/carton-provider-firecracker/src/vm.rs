@@ -7,7 +7,8 @@ use carton_wire::{Endpoint, EndpointScope};
 
 use crate::fc_api::FirecrackerClient;
 use crate::ipam::{gateway_addr, IpPool};
-use crate::net::{self, ensure_nat_egress, static_ip_boot_arg, tap_name_for_vm};
+use crate::net::{self, ensure_nat_egress, static_ip_boot_arg};
+use crate::ownership::{spawn_io, SpawnReservation};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VmError {
@@ -32,13 +33,6 @@ pub struct RunningVm {
     pub endpoints: Vec<Endpoint>,
 }
 
-fn sanitize_vm_id(vm_id: &str) -> String {
-    vm_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect()
-}
-
 pub fn jail_tree(runtime: &RuntimeSection, jail_id: &str) -> PathBuf {
     runtime.jailer_chroot_base.join("firecracker").join(jail_id)
 }
@@ -59,27 +53,49 @@ pub(crate) fn copy_jail_boot_artifacts(
     Ok((PathBuf::from("/vmlinux"), PathBuf::from("/rootfs.ext4")))
 }
 
-/// Revert partial host resources when `spawn_vm` fails after allocation.
-pub(crate) fn rollback_spawn(
-    runtime: &RuntimeSection,
+fn stop_owned_child(child: &mut Child) -> Result<(), VmError> {
+    match child
+        .try_wait()
+        .map_err(|e| spawn_io("poll owned child", e))?
+    {
+        Some(_) => Ok(()),
+        None => {
+            if let Err(error) = child.kill() {
+                if child
+                    .try_wait()
+                    .map_err(|e| spawn_io("poll owned child", e))?
+                    .is_none()
+                {
+                    return Err(spawn_io("stop owned child", error));
+                }
+            }
+            child.wait().map_err(|e| spawn_io("reap owned child", e))?;
+            Ok(())
+        }
+    }
+}
+
+/// Revert only acquisitions witnessed by this attempt; preserve remaining
+/// reservation on failure instead of recycling resources of uncertain ownership.
+fn rollback_spawn(
+    reservation: &SpawnReservation,
     ip_pool: &IpPool,
-    guest_ip: Ipv4Addr,
+    guest_ip: Option<Ipv4Addr>,
     tap: &str,
-    mut child: Option<Child>,
-    jail_id: &str,
-    vm_dir: &Path,
-) {
-    if let Some(mut c) = child.take() {
-        let _ = c.kill();
-        let _ = c.wait();
+    tap_created: bool,
+    child: Option<&mut Child>,
+    delete_tap: impl FnOnce(&str) -> Result<(), net::NetError>,
+) -> Result<(), VmError> {
+    if let Some(child) = child {
+        stop_owned_child(child)?;
     }
-    let _ = net::delete_tap(tap);
-    let _ = ip_pool.release(guest_ip);
-    let _ = std::fs::remove_dir_all(vm_dir);
-    let jail = jail_tree(runtime, jail_id);
-    if jail.exists() {
-        let _ = std::fs::remove_dir_all(jail);
+    if tap_created {
+        delete_tap(tap)?;
     }
+    if let Some(ip) = guest_ip {
+        ip_pool.release(ip)?;
+    }
+    reservation.clean_dirs()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -93,19 +109,24 @@ pub fn spawn_vm(
     mem_mib: u32,
     expose_port: u16,
 ) -> Result<RunningVm, VmError> {
-    ensure_nat_egress(&runtime.overlay_cidr)?;
-    let guest_ip = ip_pool.allocate()?;
     let gateway = gateway_addr(&runtime.overlay_cidr)?;
     let prefix = ip_pool.prefix_bits();
-    let jail_id = sanitize_vm_id(vm_id);
-    let tap = tap_name_for_vm(vm_id);
-    let vm_dir = runtime.state_dir.join("vms").join(&jail_id);
+    let (reservation, jail_id, tap) = SpawnReservation::acquire(runtime, vm_id)?;
+    let vm_dir = &reservation.vm_dir;
+    let mut guest_ip = None;
+    let mut tap_created = false;
     let mut child: Option<Child> = None;
     let mut api_socket = PathBuf::new();
 
     let result: Result<(), VmError> = (|| {
-        net::ensure_tap(&runtime.bridge_name, &tap)?;
-        std::fs::create_dir_all(&vm_dir).map_err(|e| VmError::Spawn(e.to_string()))?;
+        net::validate_new_tap(&runtime.bridge_name, &tap)?;
+        ensure_nat_egress(&runtime.overlay_cidr)?;
+        let ip = ip_pool.allocate()?;
+        guest_ip = Some(ip);
+        reservation.bind_lease(ip)?;
+        net::create_tap(&runtime.bridge_name, &tap)?;
+        tap_created = true;
+        net::configure_tap(&runtime.bridge_name, &tap)?;
 
         if runtime.use_jailer {
             let (c, sock) = spawn_jailer(runtime, &jail_id)?;
@@ -136,7 +157,7 @@ pub fn spawn_vm(
 
         let client = FirecrackerClient::new(&api_socket);
         client.configure_machine(vcpu, mem_mib)?;
-        let boot_args = static_ip_boot_arg(guest_ip, gateway, prefix);
+        let boot_args = static_ip_boot_arg(ip, gateway, prefix);
         client.set_boot_source(&kernel_arg, &boot_args)?;
         client.attach_rootfs(&rootfs_arg)?;
         let mac = net::guest_mac(vm_id);
@@ -146,10 +167,23 @@ pub fn spawn_vm(
     })();
 
     if let Err(err) = result {
-        rollback_spawn(runtime, ip_pool, guest_ip, &tap, child, &jail_id, &vm_dir);
+        if let Err(cleanup) = rollback_spawn(
+            &reservation,
+            ip_pool,
+            guest_ip,
+            &tap,
+            tap_created,
+            child.as_mut(),
+            net::delete_tap,
+        ) {
+            return Err(VmError::Spawn(format!(
+                "{err}; rollback incomplete: {cleanup}"
+            )));
+        }
         return Err(err);
     }
 
+    let guest_ip = guest_ip.expect("successful create allocated IP");
     let url = format!("http://{guest_ip}:{expose_port}");
     let endpoints = vec![Endpoint {
         scheme: "http".into(),
@@ -175,6 +209,60 @@ pub fn child_exit_status(child: &mut Child) -> std::io::Result<Option<ExitStatus
     child.try_wait()
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn teardown_vm_checked(
+    runtime: &RuntimeSection,
+    ip_pool: &IpPool,
+    api_socket: &Path,
+    tap: &str,
+    guest_ip: Ipv4Addr,
+    jail_id: &str,
+    child: &mut Child,
+) -> Result<(), VmError> {
+    teardown_vm_with(
+        runtime,
+        ip_pool,
+        api_socket,
+        tap,
+        guest_ip,
+        jail_id,
+        child,
+        net::delete_tap,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn teardown_vm_with(
+    runtime: &RuntimeSection,
+    ip_pool: &IpPool,
+    api_socket: &Path,
+    tap: &str,
+    guest_ip: Ipv4Addr,
+    jail_id: &str,
+    child: &mut Child,
+    delete_tap: impl FnOnce(&str) -> Result<(), net::NetError>,
+) -> Result<(), VmError> {
+    let reservation = SpawnReservation::verify_existing(runtime, tap, jail_id, guest_ip)?;
+    let expected_socket = if let Some(jail) = &reservation.jail_dir {
+        jail.join("root/run/firecracker.socket")
+    } else {
+        reservation.vm_dir.join("firecracker.sock")
+    };
+    if api_socket != expected_socket {
+        return Err(VmError::Spawn("unowned API socket".into()));
+    }
+    rollback_spawn(
+        &reservation,
+        ip_pool,
+        Some(guest_ip),
+        tap,
+        true,
+        Some(child),
+        delete_tap,
+    )
+}
+
+/// Legacy direct harness adapter. Provider code uses the checked result.
 pub fn teardown_vm(
     runtime: &RuntimeSection,
     ip_pool: &IpPool,
@@ -184,19 +272,11 @@ pub fn teardown_vm(
     jail_id: &str,
     child: &mut Child,
 ) {
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = net::delete_tap(tap);
-    let _ = ip_pool.release(guest_ip);
-    if api_socket.exists() {
-        let _ = std::fs::remove_file(api_socket);
+    if let Err(error) =
+        teardown_vm_checked(runtime, ip_pool, api_socket, tap, guest_ip, jail_id, child)
+    {
+        tracing::warn!(%error, "firecracker teardown refused or incomplete");
     }
-    let jail = jail_tree(runtime, jail_id);
-    if jail.exists() {
-        let _ = std::fs::remove_dir_all(jail);
-    }
-    let vm_dir = runtime.state_dir.join("vms").join(jail_id);
-    let _ = std::fs::remove_dir_all(vm_dir);
 }
 
 fn spawn_plain_firecracker(runtime: &RuntimeSection, api_socket: &Path) -> Result<Child, VmError> {
@@ -270,32 +350,108 @@ mod tests {
         );
     }
 
+    fn fixture_runtime(dir: &TempDir, use_jailer: bool) -> RuntimeSection {
+        let firecracker_bin = dir.path().join("firecracker");
+        std::fs::write(&firecracker_bin, b"fixture-not-executable").unwrap();
+        RuntimeSection {
+            state_dir: dir.path().join("state"),
+            jailer_chroot_base: dir.path().join("chroot"),
+            firecracker_bin,
+            use_jailer,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn teardown_removes_jail_and_vm_dirs() {
+    fn teardown_removes_owned_jail_claim_and_vm_dirs() {
         let dir = TempDir::new().unwrap();
         let leases = dir.path().join("leases.json");
         let pool = IpPool::open("10.42.0.0/24", &leases).unwrap();
         let ip = pool.allocate().unwrap();
-        let jail_id = "teardownvm";
-        let runtime = RuntimeSection {
-            state_dir: dir.path().join("state"),
-            jailer_chroot_base: dir.path().join("chroot"),
-            ..Default::default()
-        };
-        let jail = jail_tree(&runtime, jail_id);
-        std::fs::create_dir_all(jail.join("root")).unwrap();
-        let vm_dir = runtime.state_dir.join("vms").join(jail_id);
-        std::fs::create_dir_all(&vm_dir).unwrap();
-        let api_sock = vm_dir.join("firecracker.sock");
+        let runtime = fixture_runtime(&dir, true);
+        let (reservation, jail_id, tap) =
+            SpawnReservation::acquire(&runtime, "teardownvm").unwrap();
+        reservation.bind_lease(ip).unwrap();
+        let jail = reservation.jail_dir.as_ref().unwrap();
+        let api_sock = jail.join("root/run/firecracker.socket");
+        std::fs::create_dir_all(api_sock.parent().unwrap()).unwrap();
         std::fs::write(&api_sock, b"").unwrap();
         let mut child = Command::new("sleep").arg("30").spawn().expect("sleep");
-        teardown_vm(
-            &runtime, &pool, &api_sock, "tap-test", ip, jail_id, &mut child,
-        );
+        teardown_vm_with(
+            &runtime,
+            &pool,
+            &api_sock,
+            &tap,
+            ip,
+            &jail_id,
+            &mut child,
+            |actual| {
+                assert_eq!(actual, tap);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(child.try_wait().unwrap().is_some());
         assert!(!jail.exists());
-        assert!(!vm_dir.exists());
-        let again = pool.allocate().unwrap();
-        assert_eq!(again, ip);
+        assert!(!reservation.vm_dir.exists());
+        assert!(!reservation.tap_claim.exists());
+        assert_eq!(pool.allocate().unwrap(), ip);
+    }
+
+    #[test]
+    fn unverified_teardown_refuses_before_child_or_tap_cleanup() {
+        let dir = TempDir::new().unwrap();
+        let pool = IpPool::open("10.42.0.0/24", dir.path().join("leases.json")).unwrap();
+        let ip = pool.allocate().unwrap();
+        let runtime = fixture_runtime(&dir, false);
+        let (reservation, jail_id, tap) =
+            SpawnReservation::acquire(&runtime, "teardownvm").unwrap();
+        reservation.bind_lease(ip).unwrap();
+        let api_sock = reservation.vm_dir.join("firecracker.sock");
+        std::fs::write(&api_sock, b"keep").unwrap();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+
+        // Wrong lease, foreign socket, and missing marker must not kill or delete.
+        let wrong_ip = Ipv4Addr::new(10, 42, 0, 200);
+        assert!(teardown_vm_with(
+            &runtime,
+            &pool,
+            &api_sock,
+            &tap,
+            wrong_ip,
+            &jail_id,
+            &mut child,
+            |_| panic!("unowned TAP")
+        )
+        .is_err());
+        assert!(teardown_vm_with(
+            &runtime,
+            &pool,
+            &dir.path().join("foreign"),
+            &tap,
+            ip,
+            &jail_id,
+            &mut child,
+            |_| panic!("unowned TAP")
+        )
+        .is_err());
+        std::fs::remove_file(reservation.tap_claim.join("owner")).unwrap();
+        assert!(teardown_vm_with(
+            &runtime,
+            &pool,
+            &api_sock,
+            &tap,
+            ip,
+            &jail_id,
+            &mut child,
+            |_| panic!("unowned TAP")
+        )
+        .is_err());
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(std::fs::read(&api_sock).unwrap(), b"keep");
+        assert_ne!(pool.allocate().unwrap(), ip);
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
@@ -307,28 +463,47 @@ mod tests {
     }
 
     #[test]
-    fn rollback_releases_ip_lease() {
+    fn rollback_releases_only_acquired_lease_and_never_deletes_unacquired_tap() {
         let dir = TempDir::new().unwrap();
-        let leases = dir.path().join("leases.json");
-        let pool = IpPool::open("10.42.0.0/24", &leases).unwrap();
+        let pool = IpPool::open("10.42.0.0/24", dir.path().join("leases.json")).unwrap();
         let ip = pool.allocate().unwrap();
-        let runtime = RuntimeSection {
-            state_dir: dir.path().join("state"),
-            bridge_name: "carton0".into(),
-            overlay_cidr: "10.42.0.0/24".into(),
-            use_jailer: false,
-            ..Default::default()
-        };
-        rollback_spawn(
-            &runtime,
-            &pool,
-            ip,
-            "tap-deadbeef",
-            None,
-            "testvm",
-            &runtime.state_dir.join("vms/testvm"),
+        let runtime = fixture_runtime(&dir, false);
+        let (reservation, _, tap) = SpawnReservation::acquire(&runtime, "testvm").unwrap();
+        reservation.bind_lease(ip).unwrap();
+        rollback_spawn(&reservation, &pool, Some(ip), &tap, false, None, |_| {
+            panic!("unacquired TAP")
+        })
+        .unwrap();
+        assert!(!reservation.vm_dir.exists());
+        assert!(!reservation.tap_claim.exists());
+        assert_eq!(pool.allocate().unwrap(), ip);
+    }
+
+    #[test]
+    fn failed_tap_cleanup_retains_reservation_and_lease() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("leases.json");
+        let pool = IpPool::open("10.42.0.0/24", &path).unwrap();
+        let ip = pool.allocate().unwrap();
+        let runtime = fixture_runtime(&dir, false);
+        let (reservation, _, tap) = SpawnReservation::acquire(&runtime, "testvm").unwrap();
+        reservation.bind_lease(ip).unwrap();
+        let err = rollback_spawn(&reservation, &pool, Some(ip), &tap, true, None, |_| {
+            Err(net::NetError::Other("synthetic cleanup failure".into()))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("synthetic cleanup failure"));
+        assert!(reservation.vm_dir.exists());
+        assert!(reservation.tap_claim.exists());
+        assert!(SpawnReservation::acquire(&runtime, "testvm").is_err());
+        assert_ne!(pool.allocate().unwrap(), ip);
+        drop(pool);
+        assert_ne!(
+            IpPool::open("10.42.0.0/24", path)
+                .unwrap()
+                .allocate()
+                .unwrap(),
+            ip
         );
-        let again = pool.allocate().unwrap();
-        assert_eq!(again, ip);
     }
 }

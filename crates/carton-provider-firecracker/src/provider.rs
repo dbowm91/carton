@@ -11,7 +11,8 @@ use carton_provider::{
 use carton_wire::{Endpoint, ProviderRef};
 
 use crate::kvm;
-use crate::vm::{child_exit_status, spawn_vm, teardown_vm, RunningVm};
+use crate::ownership::jail_id_for_vm;
+use crate::vm::{child_exit_status, spawn_vm, teardown_vm_checked, RunningVm};
 
 #[derive(Debug)]
 pub struct FirecrackerProvider {
@@ -78,9 +79,21 @@ impl Provider for FirecrackerProvider {
                 "local-firecracker create requires resolved kernel and rootfs artifacts".into(),
             )
         })?;
+        let vm_id = ctx.instance_id.clone();
+        let jail_id =
+            jail_id_for_vm(&vm_id).map_err(|e| ProviderError::Validation(e.to_string()))?;
+        if self
+            .vms
+            .lock()
+            .expect("vm map")
+            .contains_key(&format!("fc-{jail_id}"))
+        {
+            return Err(ProviderError::Validation(
+                "instance already owned by provider".into(),
+            ));
+        }
         let runtime = self.runtime.clone();
         let ip_pool = Arc::clone(&self.ip_pool);
-        let vm_id = ctx.instance_id.clone();
         let kernel = boot.kernel.clone();
         let rootfs = boot.rootfs.clone();
         let vcpu = ctx.resources.vcpu.max(1);
@@ -144,8 +157,8 @@ impl Provider for FirecrackerProvider {
             let runtime = self.runtime.clone();
             let ip_pool = Arc::clone(&self.ip_pool);
             let jail_id = vm.jail_id.clone();
-            tokio::task::spawn_blocking(move || {
-                teardown_vm(
+            let cleanup = tokio::task::spawn_blocking(move || {
+                teardown_vm_checked(
                     &runtime,
                     ip_pool.as_ref(),
                     &vm.api_socket,
@@ -153,11 +166,15 @@ impl Provider for FirecrackerProvider {
                     vm.guest_ip,
                     &jail_id,
                     &mut vm.child,
-                );
+                )
             })
             .await
             .map_err(|e| ProviderError::Internal(e.to_string()))?;
-            tracing::warn!(job = %provider_ref.0, %reason, "reaped exited firecracker vm");
+            let reason = match cleanup {
+                Ok(()) => reason,
+                Err(error) => format!("{reason}; cleanup incomplete: {error}"),
+            };
+            tracing::warn!(job = %provider_ref.0, %reason, "firecracker child exited");
             return Ok(ProviderStatus::Failed(reason));
         }
 
@@ -174,8 +191,8 @@ impl Provider for FirecrackerProvider {
         let runtime = self.runtime.clone();
         let ip_pool = Arc::clone(&self.ip_pool);
         let jail_id = vm.jail_id.clone();
-        tokio::task::spawn_blocking(move || {
-            teardown_vm(
+        let (vm, cleanup) = tokio::task::spawn_blocking(move || {
+            let cleanup = teardown_vm_checked(
                 &runtime,
                 ip_pool.as_ref(),
                 &vm.api_socket,
@@ -184,9 +201,18 @@ impl Provider for FirecrackerProvider {
                 &jail_id,
                 &mut vm.child,
             );
+            (vm, cleanup)
         })
         .await
         .map_err(|e| ProviderError::Internal(e.to_string()))?;
+        if let Err(error) = cleanup {
+            // Preserve the process-local owner on a refused or incomplete delete.
+            self.vms
+                .lock()
+                .expect("vm map")
+                .insert(provider_ref.0.clone(), vm);
+            return Err(ProviderError::Internal(error.to_string()));
+        }
         Ok(AsyncJob {
             id: provider_ref.clone(),
         })
@@ -237,6 +263,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let runtime = RuntimeSection {
             state_dir: dir.path().to_path_buf(),
+            jailer_chroot_base: dir.path().join("chroot"),
             ..Default::default()
         };
         let provider = FirecrackerProvider::try_new(runtime.clone()).unwrap();
@@ -285,13 +312,48 @@ mod tests {
             .await
             .expect("status");
         assert!(
-            matches!(status, ProviderStatus::Failed(ref m) if m.contains("exited")),
+            matches!(status, ProviderStatus::Failed(ref m) if m.contains("exited") && m.contains("cleanup incomplete")),
             "expected exited failure, got {status:?}"
         );
         assert!(
             !provider.vms.lock().expect("vm map").contains_key(job_id),
             "exited vm should be reaped from map"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_unverified_cleanup_and_preserves_child_owner() {
+        use std::net::Ipv4Addr;
+        use std::process::Command;
+
+        let dir = TempDir::new().unwrap();
+        let runtime = RuntimeSection {
+            state_dir: dir.path().join("state"),
+            jailer_chroot_base: dir.path().join("chroot"),
+            use_jailer: false,
+            ..Default::default()
+        };
+        let provider = FirecrackerProvider::try_new(runtime).unwrap();
+        let job = ProviderJobId("fc-legacy".into());
+        let child = Command::new("sleep").arg("60").spawn().expect("sleep");
+        provider.vms.lock().expect("vm map").insert(
+            job.0.clone(),
+            RunningVm {
+                job_id: job.0.clone(),
+                jail_id: "legacy".into(),
+                child,
+                api_socket: dir.path().join("unowned"),
+                guest_ip: Ipv4Addr::new(10, 42, 0, 2),
+                tap: "tap-1234abcd".into(),
+                endpoints: vec![],
+            },
+        );
+        assert!(provider.delete(&job).await.is_err());
+        let mut owned = provider.vms.lock().expect("vm map");
+        let vm = owned.get_mut(&job.0).expect("owner retained");
+        assert!(vm.child.try_wait().unwrap().is_none());
+        vm.child.kill().unwrap();
+        vm.child.wait().unwrap();
     }
 
     #[test]
