@@ -5,7 +5,10 @@ use carton_core::ArtifactId;
 use carton_node_protocol::StartInstanceCommand;
 use carton_provider::BootArtifactPaths;
 use carton_wire::ArtifactResponse;
+use futures_util::StreamExt;
 use reqwest::Client;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 
 pub async fn resolve_boot_for_command(
     cfg: &NodeConfig,
@@ -66,15 +69,51 @@ async fn ensure_cached_artifact(
             resp.status()
         ));
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    let cache = cache.to_path_buf();
-    let artifact = artifact.clone();
-    tokio::task::spawn_blocking(move || {
-        carton_artifact::ensure_cached_from_blob_bytes(&cache, &artifact, &bytes)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    stream_blob_to_cache(cache, artifact, resp).await
+}
+
+async fn stream_blob_to_cache(
+    cache: &std::path::Path,
+    artifact: &ArtifactResponse,
+    resp: reqwest::Response,
+) -> Result<PathBuf, String> {
+    let expected =
+        carton_artifact::parse_sha256_digest(&artifact.digest).map_err(|e| e.to_string())?;
+    let digest_key = hex::encode(expected);
+    let dest = cache.join(&digest_key);
+    if dest.is_file() {
+        let cache = cache.to_path_buf();
+        let artifact = artifact.clone();
+        return tokio::task::spawn_blocking(move || {
+            carton_artifact::ensure_cached(&cache, &artifact).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+    let staging = cache.join(format!(
+        "{digest_key}.{}.partial",
+        uuid::Uuid::new_v4().as_simple()
+    ));
+    let mut file = tokio::fs::File::create(&staging)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        hasher.update(&chunk);
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    if hasher.finalize().as_slice() != expected {
+        let _ = tokio::fs::remove_file(&staging).await;
+        return Err(format!("digest mismatch for artifact {}", artifact.id));
+    }
+    tokio::fs::rename(&staging, &dest)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(dest)
 }
 
 async fn fetch_artifact(

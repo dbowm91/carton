@@ -78,18 +78,14 @@ fn verify_file(path: &Path, digest: &str) -> Result<(), PullError> {
     Ok(())
 }
 
-pub fn write_verified_blob(dest: &Path, digest: &str, bytes: &[u8]) -> Result<(), PullError> {
-    std::fs::write(dest, bytes)?;
-    verify_file(dest, digest)?;
-    Ok(())
-}
-
-/// Cache artifact bytes fetched from the controller `/blob` endpoint (verified digest).
-pub fn ensure_cached_from_blob_bytes(
+/// Stream bytes into the cache staging file while hashing (no full buffering).
+pub fn ensure_cached_from_blob_stream<R: Read>(
     cache_dir: &Path,
     artifact: &ArtifactResponse,
-    bytes: &[u8],
+    mut reader: R,
 ) -> Result<PathBuf, PullError> {
+    use sha2::{Digest, Sha256};
+
     std::fs::create_dir_all(cache_dir)?;
     let digest_key = digest_hex_key(&artifact.digest)?;
     let dest = cache_dir.join(&digest_key);
@@ -101,9 +97,35 @@ pub fn ensure_cached_from_blob_bytes(
         "{digest_key}.{}.partial",
         uuid::Uuid::new_v4().as_simple()
     ));
-    write_verified_blob(&staging, &artifact.digest, bytes)?;
+    let mut file = std::fs::File::create(&staging)?;
+    let expected = parse_sha256_digest(&artifact.digest)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n])?;
+    }
+    file.sync_all()?;
+    if hasher.finalize().as_slice() != expected {
+        let _ = std::fs::remove_file(&staging);
+        return Err(PullError::Validation(
+            "digest mismatch for streamed blob".into(),
+        ));
+    }
     std::fs::rename(&staging, &dest)?;
     Ok(dest)
+}
+
+pub fn ensure_cached_from_blob_bytes(
+    cache_dir: &Path,
+    artifact: &ArtifactResponse,
+    bytes: &[u8],
+) -> Result<PathBuf, PullError> {
+    ensure_cached_from_blob_stream(cache_dir, artifact, bytes)
 }
 
 fn pull_https(url: &str, dest: &Path) -> Result<(), PullError> {

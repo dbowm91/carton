@@ -156,13 +156,28 @@ async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
                     crate::node::lifecycle::instance_lifecycle_mutex(&state, &report.instance_id)
                         .await;
                 let _guard = lock.lock().await;
-                if let Err(e) =
-                    crate::node::lifecycle::apply_instance_status_report(&state, &host_id, &report)
-                        .await
+                match crate::node::lifecycle::apply_instance_status_report(
+                    &state, &host_id, &report,
+                )
+                .await
                 {
-                    tracing::warn!(%e, instance_id = %report.instance_id, "status report apply failed");
+                    Ok(()) => {
+                        if !report.report_id.is_empty() {
+                            let _ = send_json(
+                                &tx,
+                                &NodeMessage::InstanceStatusReportAck {
+                                    report_id: report.report_id.clone(),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(%e, instance_id = %report.instance_id, "status report apply failed");
+                    }
                 }
             }
+            NodeMessage::InstanceStatusReportAck { .. } => {}
             NodeMessage::CommandAck(ack) => {
                 state.nodes.touch(&host_id, session_id).await;
                 let instance_id = state

@@ -78,5 +78,9 @@ impl ControllerState {
         tokio::spawn(async move {
             run_starting_timeout_watchdog((*starting).clone()).await;
         });
+        let retries = self.clone();
+        tokio::spawn(async move {
+            lifecycle::run_pending_command_retry_loop((*retries).clone()).await;
+        });
     }
 }

@@ -52,11 +52,13 @@ async fn status_report_marks_starting_ready() {
         &state,
         "worker-a",
         &InstanceStatusReport {
+            report_id: String::new(),
             instance_id: id.as_str().to_string(),
             status: "ready".into(),
             endpoints: vec![],
             provider_job_id: Some("job".into()),
             message: None,
+            report_kind: None,
         },
     )
     .await
@@ -100,11 +102,13 @@ async fn status_report_ready_rejected_after_failed() {
         &state,
         "worker-a",
         &InstanceStatusReport {
+            report_id: String::new(),
             instance_id: id.as_str().to_string(),
             status: "ready".into(),
             endpoints: vec![],
             provider_job_id: None,
             message: None,
+            report_kind: None,
         },
     )
     .await
@@ -113,7 +117,7 @@ async fn status_report_ready_rejected_after_failed() {
 }
 
 #[tokio::test]
-async fn stop_unknown_instance_fails_ack() {
+async fn stop_unknown_instance_succeeds_when_tombstoned() {
     let cfg = NodeConfig::default();
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(ProcessLocalProvider));
@@ -126,13 +130,13 @@ async fn stop_unknown_instance_fails_ack() {
         .await;
     assert_eq!(replies.len(), 1);
     match &replies[0] {
-        NodeMessage::CommandAck(CommandAck { ok: false, .. }) => {}
-        other => panic!("expected failed ack, got {other:?}"),
+        NodeMessage::CommandAck(CommandAck { ok: true, .. }) => {}
+        other => panic!("expected ok ack for tombstoned stop, got {other:?}"),
     }
 }
 
 #[tokio::test]
-async fn duplicate_start_second_job_errors() {
+async fn duplicate_start_while_running_is_idempotent() {
     let cfg = NodeConfig::default();
     std::env::set_var(&cfg.controller.node_token_env, "unused");
     let mut registry = ProviderRegistry::new();
@@ -163,5 +167,126 @@ async fn duplicate_start_second_job_errors() {
         .await;
     assert!(again
         .iter()
-        .any(|m| matches!(m, NodeMessage::CommandAck(CommandAck { ok: false, .. }))));
+        .any(|m| matches!(m, NodeMessage::CommandAck(CommandAck { ok: true, .. }))));
+    assert!(again.iter().all(|m| {
+        !matches!(
+            m,
+            NodeMessage::InstanceStatusReport(r) if r.status == "failed"
+        )
+    }));
+}
+
+#[tokio::test]
+async fn wrong_node_command_ack_keeps_pending() {
+    use carton_controller_api::node::{NodeCommandTracker, NodeInstanceIntent};
+    use carton_store::InMemoryStore;
+    let store: SharedStore = Arc::new(InMemoryStore::default());
+    let tracker = NodeCommandTracker::new(store);
+    let id = InstanceId::new_random();
+    tracker
+        .register_dispatch(
+            "cmd-wrong".into(),
+            "worker-a",
+            &id,
+            NodeInstanceIntent::Stop,
+        )
+        .await;
+    assert!(tracker
+        .take_on_ack(
+            "worker-b",
+            &CommandAck {
+                command_id: "cmd-wrong".into(),
+                ok: true,
+                error: None,
+            },
+        )
+        .await
+        .is_none());
+    assert!(tracker
+        .take_on_ack(
+            "worker-a",
+            &CommandAck {
+                command_id: "cmd-wrong".into(),
+                ok: true,
+                error: None,
+            },
+        )
+        .await
+        .is_some());
+}
+
+#[tokio::test]
+async fn failed_stop_ack_schedules_retry() {
+    use carton_controller_api::node::{NodeCommandTracker, NodeInstanceIntent};
+    use carton_store::InMemoryStore;
+    let store: SharedStore = Arc::new(InMemoryStore::default());
+    let tracker = NodeCommandTracker::new(store);
+    let id = InstanceId::new_random();
+    tracker
+        .register_dispatch("cmd-fail".into(), "worker-a", &id, NodeInstanceIntent::Stop)
+        .await;
+    assert!(tracker
+        .take_on_ack(
+            "worker-a",
+            &CommandAck {
+                command_id: "cmd-fail".into(),
+                ok: false,
+                error: Some("boom".into()),
+            },
+        )
+        .await
+        .is_none());
+    let retries = tracker.due_retries().await;
+    assert!(retries.is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert!(!tracker.due_retries().await.is_empty());
+}
+
+#[tokio::test]
+async fn failed_report_rejected_for_ready_instance() {
+    let store: SharedStore = Arc::new(InMemoryStore::default());
+    let dir = TempDir::new().unwrap();
+    let state = ControllerState::new(
+        store.clone(),
+        Arc::new(FileObjectStorage::open(dir.path()).unwrap()) as SharedObjectStorage,
+        Arc::new(ProviderRegistry::new()),
+        "k".into(),
+        "b".into(),
+        true,
+        true,
+        20,
+        RuntimeSection::default(),
+        NodeWsSection::default(),
+    );
+    let id = InstanceId::new_random();
+    store
+        .insert_instance(InstanceRecord::new(InstanceResponse {
+            id: id.clone(),
+            tenant: "t".into(),
+            node_id: Some("worker-a".into()),
+            status: InstanceStatus::Ready,
+            live: false,
+            endpoints: vec![],
+            health: None,
+            labels: Default::default(),
+            provider_job_id: Some("job".into()),
+        }))
+        .await
+        .unwrap();
+    let err = apply_instance_status_report(
+        &state,
+        "worker-a",
+        &InstanceStatusReport {
+            report_id: String::new(),
+            instance_id: id.as_str().to_string(),
+            status: "failed".into(),
+            endpoints: vec![],
+            provider_job_id: None,
+            message: Some("late start error".into()),
+            report_kind: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("refusing failed report"));
 }

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use carton_core::InstanceId;
 use carton_node_protocol::CommandAck;
 use carton_store::{NodeIntentKind, NodePendingCommandRow, SharedStore};
+use chrono::{DateTime, Utc};
 use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,8 @@ struct PendingByCommand {
     instance_id: InstanceId,
     host_id: String,
     intent: NodeInstanceIntent,
+    next_retry_at: Option<DateTime<Utc>>,
+    dispatch_failures: u32,
 }
 
 pub struct NodeCommandTracker {
@@ -91,6 +94,8 @@ impl NodeCommandTracker {
                 instance_id: instance_id.clone(),
                 host_id: host_id.to_string(),
                 intent,
+                next_retry_at: None,
+                dispatch_failures: 0,
             },
         );
     }
@@ -158,13 +163,32 @@ impl NodeCommandTracker {
         host_id: &str,
         ack: &CommandAck,
     ) -> Option<(InstanceId, NodeInstanceIntent)> {
-        if !ack.ok {
-            return None;
-        }
-        let pending = self.by_command.write().await.remove(&ack.command_id)?;
+        let mut guard = self.by_command.write().await;
+        let pending = guard.get_mut(&ack.command_id)?;
         if pending.host_id != host_id {
+            tracing::warn!(
+                command_id = %ack.command_id,
+                expected = %pending.host_id,
+                got = %host_id,
+                "command ack from wrong node; keeping pending"
+            );
             return None;
         }
+        if !ack.ok {
+            pending.dispatch_failures = pending.dispatch_failures.saturating_add(1);
+            let secs = (1u64 << pending.dispatch_failures.min(6)).min(60);
+            pending.next_retry_at = Some(Utc::now() + chrono::Duration::seconds(secs as i64));
+            tracing::warn!(
+                command_id = %ack.command_id,
+                instance_id = %pending.instance_id,
+                ?pending.intent,
+                retry_secs = secs,
+                "node command failed; scheduled retry"
+            );
+            return None;
+        }
+        let pending = guard.remove(&ack.command_id)?;
+        drop(guard);
         if let Err(err) = self
             .store
             .delete_node_pending_command(&ack.command_id)
@@ -173,6 +197,36 @@ impl NodeCommandTracker {
             tracing::warn!(%err, command_id = %ack.command_id, "failed to delete pending command row");
         }
         Some((pending.instance_id, pending.intent))
+    }
+
+    pub async fn due_retries(&self) -> Vec<(String, QueuedIntent)> {
+        let now = Utc::now();
+        let guard = self.by_command.read().await;
+        guard
+            .iter()
+            .filter_map(|(command_id, pending)| {
+                if pending.next_retry_at.is_none_or(|t| t > now) {
+                    return None;
+                }
+                Some((
+                    pending.host_id.clone(),
+                    QueuedIntent {
+                        instance_id: pending.instance_id.clone(),
+                        intent: pending.intent,
+                        command_id: command_id.clone(),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn note_dispatch_failure(&self, command_id: &str) {
+        let mut guard = self.by_command.write().await;
+        if let Some(p) = guard.get_mut(command_id) {
+            p.dispatch_failures = p.dispatch_failures.saturating_add(1);
+            let secs = (1u64 << p.dispatch_failures.min(6)).min(60);
+            p.next_retry_at = Some(Utc::now() + chrono::Duration::seconds(secs as i64));
+        }
     }
 
     pub async fn requeue_after_dispatch_failure(&self, host_id: &str, item: QueuedIntent) {

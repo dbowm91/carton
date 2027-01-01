@@ -97,6 +97,8 @@ pub async fn run_starting_timeout_watchdog(state: ControllerState) {
             }
         };
         for id in expired {
+            let lock = instance_lifecycle_mutex(&state, id.as_str()).await;
+            let _guard = lock.lock().await;
             let Ok(rec) = state.store.get_instance(&id).await else {
                 clear_starting(&state, &id).await;
                 continue;
@@ -112,26 +114,34 @@ pub async fn run_starting_timeout_watchdog(state: ControllerState) {
                     .register_dispatch(command_id.clone(), node_id, &id, NodeInstanceIntent::Stop)
                     .await;
                 if state.nodes.is_connected(node_id).await {
-                    let _ = dispatch_stop_instance(&state, node_id, &id, &command_id).await;
+                    if dispatch_stop_instance(&state, node_id, &id, &command_id)
+                        .await
+                        .is_err()
+                    {
+                        state.node_commands.note_dispatch_failure(&command_id).await;
+                        state
+                            .node_commands
+                            .requeue_after_dispatch_failure(
+                                node_id,
+                                super::commands::QueuedIntent {
+                                    instance_id: id.clone(),
+                                    intent: NodeInstanceIntent::Stop,
+                                    command_id,
+                                },
+                            )
+                            .await;
+                    }
+                } else {
+                    state
+                        .node_commands
+                        .queue_for_offline_host(node_id, &id, NodeInstanceIntent::Stop, command_id)
+                        .await;
                 }
             }
-            tracing::warn!(instance_id = %id, "starting timeout; failing instance");
-            let mut failed = rec.response;
-            failed.status = InstanceStatus::Failed;
-            let lock = instance_lifecycle_mutex(&state, id.as_str()).await;
-            let _guard = lock.lock().await;
-            let replaced = state
-                .store
-                .replace_instance_guarded(
-                    InstanceWriteGuard::ReportFailed,
-                    InstanceRecord::new(failed),
-                    None,
-                )
-                .await;
-            if replaced.is_ok() {
-                let _ = state.store.release_instance_placement(&id).await;
-            }
-            clear_starting(&state, &id).await;
+            tracing::warn!(
+                instance_id = %id,
+                "starting timeout; stop queued — holding placement until node ack"
+            );
         }
     }
 }
@@ -231,6 +241,51 @@ pub async fn replay_queued_node_intents(state: &ControllerState, host_id: &str) 
     }
 }
 
+pub async fn run_pending_command_retry_loop(state: ControllerState) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let retries = state.node_commands.due_retries().await;
+        for (host_id, item) in retries {
+            if !state.nodes.is_connected(&host_id).await {
+                state
+                    .node_commands
+                    .requeue_after_dispatch_failure(&host_id, item)
+                    .await;
+                continue;
+            }
+            state
+                .node_commands
+                .register_dispatch(
+                    item.command_id.clone(),
+                    &host_id,
+                    &item.instance_id,
+                    item.intent,
+                )
+                .await;
+            let dispatch_ok = match item.intent {
+                NodeInstanceIntent::Stop => {
+                    dispatch_stop_instance(&state, &host_id, &item.instance_id, &item.command_id)
+                        .await
+                }
+                NodeInstanceIntent::Delete => {
+                    dispatch_delete_instance(&state, &host_id, &item.instance_id, &item.command_id)
+                        .await
+                }
+            };
+            if dispatch_ok.is_err() {
+                state
+                    .node_commands
+                    .note_dispatch_failure(&item.command_id)
+                    .await;
+                state
+                    .node_commands
+                    .requeue_after_dispatch_failure(&host_id, item)
+                    .await;
+            }
+        }
+    }
+}
+
 pub async fn on_command_ack(
     state: &ControllerState,
     host_id: &str,
@@ -239,10 +294,6 @@ pub async fn on_command_ack(
     let Some((id, intent)) = state.node_commands.take_on_ack(host_id, ack).await else {
         return Ok(());
     };
-    if !ack.ok {
-        tracing::warn!(instance_id = %id, ?intent, "node command failed");
-        return Ok(());
-    }
     match intent {
         NodeInstanceIntent::Stop => {
             state
@@ -312,6 +363,12 @@ pub async fn apply_instance_status_report(
     if status == InstanceStatus::Failed {
         if rec.response.status == InstanceStatus::Stopped {
             return Err("cannot fail a stopped instance".into());
+        }
+        if rec.response.status == InstanceStatus::Ready {
+            return Err(format!(
+                "refusing failed report for already-running instance {}",
+                report.instance_id
+            ));
         }
         let lock = instance_lifecycle_mutex(state, report.instance_id.as_str()).await;
         let _guard = lock.lock().await;

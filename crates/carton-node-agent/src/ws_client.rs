@@ -144,6 +144,9 @@ async fn connect_once(
     heartbeat_tick.tick().await;
     let (reply_tx, mut reply_rx) = mpsc::channel::<NodeMessage>(32);
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<NodeMessage>(32);
+    for msg in handler.pending_outbound_reports().await {
+        let _ = reply_tx.send(msg).await;
+    }
     let handler_worker = handler.clone();
     let reply_worker = reply_tx.clone();
     tokio::spawn(async move {
@@ -166,6 +169,9 @@ async fn connect_once(
                 });
                 write.send(Message::Text(encode_message(&msg).map_err(|e| e.to_string())?.into()))
                     .await.map_err(|e| e.to_string())?;
+                for reply in handler.poll_exit_reports().await {
+                    let _ = reply_tx.send(reply).await;
+                }
             }
             Some(reply) = reply_rx.recv() => {
                 write
@@ -180,11 +186,14 @@ async fn connect_once(
                 let msg = incoming.map_err(|e| e.to_string())?;
                 if let Message::Text(text) = msg {
                     if let Ok(parsed) = parse_message(&text) {
-                        match &parsed {
+                        match parsed {
                             NodeMessage::StartInstance(_)
                             | NodeMessage::StopInstance { .. }
                             | NodeMessage::DeleteInstance { .. } => {
                                 let _ = cmd_tx.send(parsed).await;
+                            }
+                            NodeMessage::InstanceStatusReportAck { report_id } => {
+                                handler.on_status_report_acked(&report_id).await;
                             }
                             _ => {}
                         }
