@@ -1,0 +1,47 @@
+name: Frozen Carton x86-64 lab build
+on:
+  push:
+    branches: [work/qualification-carton-x86-b741401]
+    paths: [.github/workflows/qualification-carton-x86-b741401.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_BUILD_JOBS: "2"
+      FROZEN_SOURCE: b741401ba961c7cc546c39cb7c2b1d1a28651782
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: b741401ba961c7cc546c39cb7c2b1d1a28651782
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: "1.89.0"
+      - name: Build exact locked Carton binary
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FROZEN_SOURCE"
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "x86_64-unknown-linux-gnu"
+          cargo build --locked --profile ci --bin carton
+          file target/ci/carton | grep -E 'ELF (64-bit|64 bit).*x86-64'
+          git diff --exit-code
+          mkdir -p dist/bin
+          install -m 755 target/ci/carton dist/bin/carton
+          printf 'source=%s\nworkflow_run=%s\n' "$FROZEN_SOURCE" "$GITHUB_RUN_ID" > dist/provenance.txt
+          rustc -vV >> dist/provenance.txt
+          sha256sum Cargo.lock >> dist/provenance.txt
+          (cd dist && sha256sum bin/carton > binary.sha256)
+          tar -czf carton-x86_64-b741401.tar.gz -C dist bin/carton provenance.txt binary.sha256
+          sha256sum carton-x86_64-b741401.tar.gz > carton-x86_64-b741401.tar.gz.sha256
+          test "$(stat -c %s carton-x86_64-b741401.tar.gz)" -lt 104857600
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: carton-x86_64-frozen-b741401
+          path: |
+            carton-x86_64-b741401.tar.gz
+            carton-x86_64-b741401.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
