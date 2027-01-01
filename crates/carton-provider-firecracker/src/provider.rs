@@ -11,7 +11,7 @@ use carton_provider::{
 use carton_wire::{Endpoint, ProviderRef};
 
 use crate::kvm;
-use crate::vm::{spawn_vm, teardown_vm, RunningVm};
+use crate::vm::{child_exit_status, spawn_vm, teardown_vm, RunningVm};
 
 #[derive(Debug)]
 pub struct FirecrackerProvider {
@@ -114,21 +114,54 @@ impl Provider for FirecrackerProvider {
     }
 
     async fn status(&self, provider_ref: &ProviderJobId) -> Result<ProviderStatus, ProviderError> {
-        let guard = self.vms.lock().expect("vm map");
-        if guard.contains_key(&provider_ref.0) {
-            return Ok(ProviderStatus::Ready);
+        let exited = {
+            let mut guard = self.vms.lock().expect("vm map");
+            let Some(vm) = guard.get_mut(&provider_ref.0) else {
+                return Ok(if kvm::kvm_available() {
+                    ProviderStatus::Failed(format!("unknown provider job {}", provider_ref.0))
+                } else {
+                    ProviderStatus::Failed(format!("kvm unavailable for {}", provider_ref.0))
+                });
+            };
+            match child_exit_status(&mut vm.child) {
+                Ok(opt) => opt,
+                Err(e) => {
+                    return Ok(ProviderStatus::Failed(format!(
+                        "cannot poll firecracker child: {e}"
+                    )));
+                }
+            }
+        };
+
+        if let Some(exit) = exited {
+            let Some(mut vm) = self.vms.lock().expect("vm map").remove(&provider_ref.0) else {
+                return Ok(ProviderStatus::Failed(format!(
+                    "unknown provider job {}",
+                    provider_ref.0
+                )));
+            };
+            let reason = format!("firecracker process exited with {exit}");
+            let runtime = self.runtime.clone();
+            let ip_pool = Arc::clone(&self.ip_pool);
+            let jail_id = vm.jail_id.clone();
+            tokio::task::spawn_blocking(move || {
+                teardown_vm(
+                    &runtime,
+                    ip_pool.as_ref(),
+                    &vm.api_socket,
+                    &vm.tap,
+                    vm.guest_ip,
+                    &jail_id,
+                    &mut vm.child,
+                );
+            })
+            .await
+            .map_err(|e| ProviderError::Internal(e.to_string()))?;
+            tracing::warn!(job = %provider_ref.0, %reason, "reaped exited firecracker vm");
+            return Ok(ProviderStatus::Failed(reason));
         }
-        if kvm::kvm_available() {
-            Ok(ProviderStatus::Failed(format!(
-                "unknown provider job {}",
-                provider_ref.0
-            )))
-        } else {
-            Ok(ProviderStatus::Failed(format!(
-                "kvm unavailable for {}",
-                provider_ref.0
-            )))
-        }
+
+        Ok(ProviderStatus::Ready)
     }
 
     async fn delete(&self, provider_ref: &ProviderJobId) -> Result<AsyncJob, ProviderError> {
@@ -183,6 +216,82 @@ mod tests {
             ..Default::default()
         };
         assert!(FirecrackerProvider::try_new(runtime).is_err());
+    }
+
+    #[test]
+    fn try_new_rejects_root_jailer_uid() {
+        let runtime = RuntimeSection {
+            jailer_uid: 0,
+            use_jailer: true,
+            ..Default::default()
+        };
+        assert!(runtime.validate().is_err());
+        assert!(FirecrackerProvider::try_new(runtime).is_err());
+    }
+
+    #[tokio::test]
+    async fn status_transitions_from_ready_to_exited() {
+        use std::net::Ipv4Addr;
+        use std::process::Command;
+
+        let dir = TempDir::new().unwrap();
+        let runtime = RuntimeSection {
+            state_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let provider = FirecrackerProvider::try_new(runtime.clone()).unwrap();
+        let job_id = "fc-exited-test";
+        let child = Command::new("sleep").arg("60").spawn().expect("sleep");
+        let vm = RunningVm {
+            job_id: job_id.into(),
+            jail_id: "exitedtest".into(),
+            child,
+            api_socket: dir.path().join("sock"),
+            guest_ip: Ipv4Addr::new(10, 42, 0, 2),
+            tap: "tap-dead".into(),
+            endpoints: vec![],
+        };
+        provider
+            .vms
+            .lock()
+            .expect("vm map")
+            .insert(job_id.into(), vm);
+
+        assert!(matches!(
+            provider.status(&ProviderJobId(job_id.into())).await,
+            Ok(ProviderStatus::Ready)
+        ));
+
+        provider
+            .vms
+            .lock()
+            .expect("vm map")
+            .get_mut(job_id)
+            .expect("vm")
+            .child
+            .kill()
+            .unwrap();
+        let _ = provider
+            .vms
+            .lock()
+            .expect("vm map")
+            .get_mut(job_id)
+            .expect("vm")
+            .child
+            .wait();
+
+        let status = provider
+            .status(&ProviderJobId(job_id.into()))
+            .await
+            .expect("status");
+        assert!(
+            matches!(status, ProviderStatus::Failed(ref m) if m.contains("exited")),
+            "expected exited failure, got {status:?}"
+        );
+        assert!(
+            !provider.vms.lock().expect("vm map").contains_key(job_id),
+            "exited vm should be reaped from map"
+        );
     }
 
     #[test]

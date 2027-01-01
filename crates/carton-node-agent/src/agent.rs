@@ -504,6 +504,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outbound_reports_replay_after_reconnect_until_controller_ack() {
+        let cfg = NodeConfig::default();
+        let agent = NodeAgent::new(cfg, Arc::new(ProviderRegistry::new()));
+        let _queued = agent.queue_outbound_report(
+            InstanceStatusReport {
+                report_id: "status-rid".into(),
+                instance_id: "inst-replay".into(),
+                status: "ready".into(),
+                endpoints: vec![],
+                provider_job_id: Some("job-1".into()),
+                message: None,
+                report_kind: None,
+            },
+            false,
+        );
+        let _exit = agent.queue_outbound_report(
+            InstanceStatusReport {
+                report_id: "exit-rid".into(),
+                instance_id: "inst-exit-replay".into(),
+                status: "failed".into(),
+                endpoints: vec![],
+                provider_job_id: Some("job-2".into()),
+                message: Some("exited".into()),
+                report_kind: Some("vm_exit".into()),
+            },
+            true,
+        );
+        let handler: Arc<dyn NodeCommandHandler> = Arc::new(agent.clone());
+        let pending = handler.pending_outbound_reports().await;
+        assert_eq!(pending.len(), 2);
+        let replay = handler.pending_outbound_reports().await;
+        assert_eq!(
+            replay.len(),
+            2,
+            "pending map retains reports until controller ack"
+        );
+        handler.on_status_report_acked("status-rid").await;
+        assert_eq!(handler.pending_outbound_reports().await.len(), 1);
+        handler.on_status_report_acked("exit-rid").await;
+        assert!(handler.pending_outbound_reports().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn vm_exit_report_cleared_only_after_controller_ack() {
+        let cfg = NodeConfig::default();
+        let agent = NodeAgent::new(cfg, Arc::new(ProviderRegistry::new()));
+        agent.provider_jobs.write().unwrap().insert(
+            "inst-exit".into(),
+            (ProviderJobId("job-exit".into()), "local-firecracker".into()),
+        );
+        let msg = agent.queue_outbound_report(
+            InstanceStatusReport {
+                report_id: String::new(),
+                instance_id: "inst-exit".into(),
+                status: "failed".into(),
+                endpoints: vec![],
+                provider_job_id: Some("job-exit".into()),
+                message: Some("exited".into()),
+                report_kind: Some("vm_exit".into()),
+            },
+            true,
+        );
+        let report_id = match msg {
+            NodeMessage::InstanceStatusReport(r) => r.report_id,
+            _ => panic!("expected report"),
+        };
+        assert!(agent
+            .provider_jobs
+            .read()
+            .unwrap()
+            .contains_key("inst-exit"));
+        agent.on_status_report_acked(&report_id).await;
+        assert!(!agent
+            .provider_jobs
+            .read()
+            .unwrap()
+            .contains_key("inst-exit"));
+    }
+
+    #[tokio::test]
     async fn stop_after_exit_confirmed_is_idempotent() {
         let cfg = NodeConfig::default();
         let agent = NodeAgent::new(cfg, Arc::new(ProviderRegistry::new()));
