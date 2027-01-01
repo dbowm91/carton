@@ -409,3 +409,99 @@ async fn create_fails_closed_when_process_local_disallowed() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn unowned_workload_admission_is_refused_and_legacy_records_remain_accessible() {
+    use carton_core::{RunId, SessionId};
+    use carton_store::{RunRecord, SessionRecord};
+    use carton_wire::{RunResponse, RunStatus, SessionResponse, SessionStatus};
+
+    let (_dir, state) = test_state();
+    let store = state.store.clone();
+    let run = RunId::new_random();
+    let session = SessionId::new_random();
+    store
+        .insert_run(RunRecord(RunResponse {
+            id: run.clone(),
+            status: RunStatus::Pending,
+            endpoints: vec![],
+            exit_code: None,
+        }))
+        .await
+        .unwrap();
+    store
+        .insert_session(SessionRecord(SessionResponse {
+            id: session.clone(),
+            status: SessionStatus::Pending,
+            live: false,
+            endpoints: vec![],
+            labels: Default::default(),
+        }))
+        .await
+        .unwrap();
+    let app = build_router(state);
+    for (path, body) in [
+        (
+            "/v1/runs",
+            serde_json::json!({"artifact_id":"art_fixture", "handler":"http", "timeout_seconds":1, "provider":{"type":"process-local"}}),
+        ),
+        (
+            "/v1/sessions",
+            serde_json::json!({"tenant":"fixture", "repo_url":"https://example.invalid/unused", "idle_timeout_seconds":1, "max_duration_seconds":2, "provider":{"type":"process-local"}}),
+        ),
+    ] {
+        for (token, provider, expected) in [
+            ("wrong-key", "process-local", StatusCode::UNAUTHORIZED),
+            ("binder-key", "process-local", StatusCode::UNAUTHORIZED),
+            ("test-key", "unknown-provider", StatusCode::FORBIDDEN),
+            ("test-key", "process-local", StatusCode::NOT_IMPLEMENTED),
+            ("test-key", "local-firecracker", StatusCode::NOT_IMPLEMENTED),
+        ] {
+            let mut body = body.clone();
+            body["provider"]["type"] = provider.into();
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), expected);
+            assert!(resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty());
+        }
+    }
+    assert!(store.list_instances().await.unwrap().is_empty());
+    assert!(store.list_events_after(None, 10).await.unwrap().is_empty());
+    for path in [format!("/v1/runs/{run}"), format!("/v1/sessions/{session}")] {
+        let req = Request::builder()
+            .uri(path)
+            .header("authorization", "Bearer test-key")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["status"], "pending");
+        assert_eq!(body["endpoints"], serde_json::json!([]));
+    }
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/sessions/{session}"))
+        .header("authorization", "Bearer test-key")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.oneshot(req).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(store.get_session(&session).await.is_err());
+    assert!(store.get_run(&run).await.is_ok());
+}
