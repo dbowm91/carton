@@ -6,6 +6,8 @@ node_token_env = "CARTON_NODE_TOKEN"
 
 [provider]
 firecracker_socket = "/run/firecracker.socket"
+# Provider-owned leases and VM/TAP reservation directories.
+state_dir = "/var/lib/carton/runtime"
 require_kvm = true
 use_jailer = true
 # Dev only: skip jailer and run plain firecracker (not for production).

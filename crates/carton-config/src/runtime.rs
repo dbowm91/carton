@@ -84,7 +84,7 @@ impl RuntimeSection {
             object_store_dir: default_object_store_dir(),
             artifact_import_dir: default_artifact_import_dir(),
             object_store_max_ingest_bytes: default_object_store_max_ingest_bytes(),
-            state_dir: default_state_dir(),
+            state_dir: node.provider.state_dir.clone(),
             bridge_name: node.network.bridge_name.clone(),
             overlay_cidr: node.network.overlay_cidr.clone(),
             use_jailer: node.provider.use_jailer && !node.provider.plain_firecracker,
@@ -109,7 +109,7 @@ fn default_artifact_import_dir() -> PathBuf {
 fn default_object_store_max_ingest_bytes() -> u64 {
     5 * 1024 * 1024 * 1024
 }
-fn default_state_dir() -> PathBuf {
+pub(crate) fn default_state_dir() -> PathBuf {
     PathBuf::from("/var/lib/carton/runtime")
 }
 fn default_bridge() -> String {
