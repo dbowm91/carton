@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
@@ -151,30 +152,33 @@ async fn handle_node_socket(state: ControllerState, socket: WebSocket) {
             }
             NodeMessage::InstanceStatusReport(report) => {
                 state.nodes.touch(&host_id, session_id).await;
-                let state_bg = state.clone();
-                let host_bg = host_id.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = crate::node::lifecycle::apply_instance_status_report(
-                        &state_bg, &host_bg, &report,
-                    )
-                    .await
-                    {
-                        tracing::warn!(%e, instance_id = %report.instance_id, "status report apply failed");
-                    }
-                });
+                let lock =
+                    crate::node::lifecycle::instance_lifecycle_mutex(&state, &report.instance_id)
+                        .await;
+                let _guard = lock.lock().await;
+                if let Err(e) =
+                    crate::node::lifecycle::apply_instance_status_report(&state, &host_id, &report)
+                        .await
+                {
+                    tracing::warn!(%e, instance_id = %report.instance_id, "status report apply failed");
+                }
             }
             NodeMessage::CommandAck(ack) => {
                 state.nodes.touch(&host_id, session_id).await;
-                let state_bg = state.clone();
-                let host_bg = host_id.clone();
-                let ack_bg = ack.clone();
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        crate::node::lifecycle::on_command_ack(&state_bg, &host_bg, &ack_bg).await
-                    {
-                        tracing::warn!(%e, command_id = %ack_bg.command_id, "command ack failed");
-                    }
-                });
+                let instance_id = state
+                    .node_commands
+                    .peek_instance_for_ack(&ack.command_id)
+                    .await;
+                let lock = if let Some(id) = instance_id.as_deref() {
+                    crate::node::lifecycle::instance_lifecycle_mutex(&state, id).await
+                } else {
+                    Arc::new(tokio::sync::Mutex::new(()))
+                };
+                let _guard = lock.lock().await;
+                if let Err(e) = crate::node::lifecycle::on_command_ack(&state, &host_id, &ack).await
+                {
+                    tracing::warn!(%e, command_id = %ack.command_id, "command ack failed");
+                }
             }
             other => {
                 let _ = send_json(

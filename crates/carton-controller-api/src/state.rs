@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use carton_config::{NodeWsSection, RuntimeSection};
 use carton_object_store::ObjectStorage;
@@ -27,6 +28,8 @@ pub struct ControllerState {
     pub node_ws: NodeWsSection,
     pub node_commands: Arc<NodeCommandTracker>,
     pub instance_starting_since: StartingTracker,
+    /// Serialize status reports and command acks per instance.
+    pub instance_lifecycle_locks: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl ControllerState {
@@ -43,6 +46,7 @@ impl ControllerState {
         runtime: RuntimeSection,
         node_ws: NodeWsSection,
     ) -> Self {
+        let node_commands = lifecycle::new_node_command_tracker(store.clone());
         Self {
             store,
             object_store,
@@ -55,12 +59,17 @@ impl ControllerState {
             max_instances_per_tenant,
             runtime,
             node_ws,
-            node_commands: lifecycle::new_node_command_tracker(),
+            node_commands,
             instance_starting_since: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            instance_lifecycle_locks: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
     pub fn spawn_background_tasks(self: &Arc<Self>) {
+        let hydrate = self.clone();
+        tokio::spawn(async move {
+            lifecycle::hydrate_starting_markers(&hydrate).await;
+        });
         let watchdog = self.clone();
         tokio::spawn(async move {
             run_node_watchdog((*watchdog).clone()).await;

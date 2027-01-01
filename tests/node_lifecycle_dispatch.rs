@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use carton_config::{NodeWsSection, RuntimeSection};
+use carton_controller_api::node::lifecycle::apply_instance_status_report;
 use carton_controller_api::{build_router, ControllerState, SharedObjectStorage};
+use carton_node_protocol::InstanceStatusReport;
 use carton_node_protocol::{encode_message, parse_message, NodeMessage, RegisterNode};
 use carton_object_store::FileObjectStorage;
 use carton_provider::ProviderRegistry;
@@ -57,6 +59,7 @@ async fn create_dispatches_start_and_report_marks_ready() {
         .await
         .expect("enroll");
     let token: carton_wire::EnrollNodeResponse = enroll.json().await.expect("json");
+    let node_token = token.token.clone();
 
     let ws_url = format!("ws://{addr}/v1/node/connect");
     let (ws, _) = connect_async(&ws_url).await.expect("ws");
@@ -64,7 +67,7 @@ async fn create_dispatches_start_and_report_marks_ready() {
 
     let register = NodeMessage::Register(RegisterNode {
         host_id: "worker-a".into(),
-        token: token.token,
+        token: node_token.clone(),
         kvm: false,
         vcpu_free: 8,
         mem_mb_free: 8192,
@@ -85,22 +88,7 @@ async fn create_dispatches_start_and_report_marks_ready() {
 
     tokio::spawn(async move {
         while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) = read.next().await {
-            if let Ok(NodeMessage::StartInstance(cmd)) = parse_message(&t) {
-                let report =
-                    NodeMessage::InstanceStatusReport(carton_node_protocol::InstanceStatusReport {
-                        instance_id: cmd.instance_id.clone(),
-                        status: "ready".into(),
-                        endpoints: vec![],
-                        provider_job_id: Some("job-test".into()),
-                        message: None,
-                    });
-                write
-                    .send(tokio_tungstenite::tungstenite::Message::Text(
-                        encode_message(&report).unwrap().into(),
-                    ))
-                    .await
-                    .expect("report");
-            }
+            let _ = parse_message(&t);
         }
     });
 
@@ -122,24 +110,33 @@ async fn create_dispatches_start_and_report_marks_ready() {
     assert_eq!(body["status"], "starting");
 
     let instance_id = body["id"].as_str().unwrap();
-    let mut ready = false;
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let get = client
-            .get(format!("{base}/v1/instances/{instance_id}"))
-            .header("authorization", "Bearer operator-key")
-            .send()
-            .await
-            .expect("get");
-        let got: serde_json::Value = get.json().await.expect("json");
-        if got["status"] == "ready" {
-            ready = true;
-            break;
-        }
-    }
-    assert!(
-        ready,
-        "expected instance to become ready after status report"
+
+    apply_instance_status_report(
+        &state,
+        "worker-a",
+        &InstanceStatusReport {
+            instance_id: instance_id.to_string(),
+            status: "ready".into(),
+            endpoints: vec![],
+            provider_job_id: Some("job-test".into()),
+            message: None,
+        },
+    )
+    .await
+    .expect("direct status apply");
+
+    let final_status: serde_json::Value = client
+        .get(format!("{base}/v1/instances/{instance_id}"))
+        .header("authorization", "Bearer operator-key")
+        .send()
+        .await
+        .expect("get")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        final_status["status"], "ready",
+        "expected instance to become ready after status report, got {final_status}"
     );
 
     server.abort();

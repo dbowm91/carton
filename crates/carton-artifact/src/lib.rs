@@ -3,7 +3,7 @@ mod pull;
 mod register;
 
 pub use digest::{parse_sha256_digest, DigestError};
-pub use pull::{ensure_cached, PullError};
+pub use pull::{ensure_cached, ensure_cached_from_blob_bytes, PullError};
 pub use register::{register, validate_boot_artifacts, ArtifactError};
 
 use carton_wire::{ArtifactKind, ArtifactResponse, RegisterArtifactRequest};

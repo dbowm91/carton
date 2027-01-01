@@ -31,52 +31,107 @@ pub fn new_command_id() -> String {
 
 pub type StartingTracker = Arc<RwLock<HashMap<String, DateTime<Utc>>>>;
 
-pub async fn mark_starting(tracker: &StartingTracker, id: &InstanceId) {
-    tracker
+pub async fn mark_starting(state: &ControllerState, id: &InstanceId) {
+    let now = Utc::now();
+    state
+        .instance_starting_since
         .write()
         .await
-        .insert(id.as_str().to_string(), Utc::now());
+        .insert(id.as_str().to_string(), now);
+    if let Err(err) = state.store.mark_instance_starting(id, now).await {
+        tracing::warn!(%err, instance_id = %id, "failed to persist starting marker");
+    }
 }
 
-pub async fn clear_starting(tracker: &StartingTracker, id: &InstanceId) {
-    tracker.write().await.remove(id.as_str());
+pub async fn clear_starting(state: &ControllerState, id: &InstanceId) {
+    state
+        .instance_starting_since
+        .write()
+        .await
+        .remove(id.as_str());
+    if let Err(err) = state.store.clear_instance_starting(id).await {
+        tracing::warn!(%err, instance_id = %id, "failed to clear starting marker");
+    }
+}
+
+pub async fn hydrate_starting_markers(state: &ControllerState) {
+    let deadline = Utc::now() + chrono::Duration::days(3650);
+    let Ok(rows) = state.store.list_instance_starting_before(deadline).await else {
+        return;
+    };
+    let mut guard = state.instance_starting_since.write().await;
+    for (id, at) in rows {
+        guard.insert(id.as_str().to_string(), at);
+    }
+}
+
+pub async fn instance_lifecycle_mutex(
+    state: &ControllerState,
+    instance_id: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    if let Some(lock) = state
+        .instance_lifecycle_locks
+        .read()
+        .await
+        .get(instance_id)
+        .cloned()
+    {
+        return lock;
+    }
+    let mut write = state.instance_lifecycle_locks.write().await;
+    write
+        .entry(instance_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 pub async fn run_starting_timeout_watchdog(state: ControllerState) {
     loop {
         tokio::time::sleep(Duration::from_secs(30)).await;
-        let expired: Vec<InstanceId> = {
-            let guard = state.instance_starting_since.read().await;
-            let now = Utc::now();
-            guard
-                .iter()
-                .filter(|(_, since)| {
-                    (now - **since).to_std().unwrap_or(Duration::ZERO) > STARTING_TIMEOUT
-                })
-                .filter_map(|(id, _)| InstanceId::parse(id))
-                .collect()
+        let cutoff = Utc::now() - chrono::Duration::from_std(STARTING_TIMEOUT).unwrap_or_default();
+        let expired = match state.store.list_instance_starting_before(cutoff).await {
+            Ok(rows) => rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            Err(err) => {
+                tracing::warn!(%err, "starting timeout list failed");
+                continue;
+            }
         };
         for id in expired {
             let Ok(rec) = state.store.get_instance(&id).await else {
+                clear_starting(&state, &id).await;
                 continue;
             };
             if rec.response.status != InstanceStatus::Starting {
-                clear_starting(&state.instance_starting_since, &id).await;
+                clear_starting(&state, &id).await;
                 continue;
+            }
+            if let Some(node_id) = rec.response.node_id.as_deref() {
+                let command_id = new_command_id();
+                state
+                    .node_commands
+                    .register_dispatch(command_id.clone(), node_id, &id, NodeInstanceIntent::Stop)
+                    .await;
+                if state.nodes.is_connected(node_id).await {
+                    let _ = dispatch_stop_instance(&state, node_id, &id, &command_id).await;
+                }
             }
             tracing::warn!(instance_id = %id, "starting timeout; failing instance");
             let mut failed = rec.response;
             failed.status = InstanceStatus::Failed;
-            let _ = state
+            let lock = instance_lifecycle_mutex(&state, id.as_str()).await;
+            let _guard = lock.lock().await;
+            let replaced = state
                 .store
                 .replace_instance_guarded(
-                    InstanceWriteGuard::NotStopped,
+                    InstanceWriteGuard::ReportFailed,
                     InstanceRecord::new(failed),
                     None,
                 )
                 .await;
-            let _ = state.store.release_instance_placement(&id).await;
-            clear_starting(&state.instance_starting_since, &id).await;
+            if replaced.is_ok() {
+                let _ = state.store.release_instance_placement(&id).await;
+            }
+            clear_starting(&state, &id).await;
         }
     }
 }
@@ -150,32 +205,29 @@ pub async fn dispatch_delete_instance(
 pub async fn replay_queued_node_intents(state: &ControllerState, host_id: &str) {
     let queued = state.node_commands.drain_queued(host_id).await;
     for item in queued {
-        let _ = match item.intent {
+        state
+            .node_commands
+            .register_dispatch(
+                item.command_id.clone(),
+                host_id,
+                &item.instance_id,
+                item.intent,
+            )
+            .await;
+        let dispatch_ok = match item.intent {
             NodeInstanceIntent::Stop => {
-                state
-                    .node_commands
-                    .register_dispatch(
-                        item.command_id.clone(),
-                        host_id,
-                        &item.instance_id,
-                        NodeInstanceIntent::Stop,
-                    )
-                    .await;
                 dispatch_stop_instance(state, host_id, &item.instance_id, &item.command_id).await
             }
             NodeInstanceIntent::Delete => {
-                state
-                    .node_commands
-                    .register_dispatch(
-                        item.command_id.clone(),
-                        host_id,
-                        &item.instance_id,
-                        NodeInstanceIntent::Delete,
-                    )
-                    .await;
                 dispatch_delete_instance(state, host_id, &item.instance_id, &item.command_id).await
             }
         };
+        if dispatch_ok.is_err() {
+            state
+                .node_commands
+                .requeue_after_dispatch_failure(host_id, item)
+                .await;
+        }
     }
 }
 
@@ -253,7 +305,7 @@ pub async fn apply_instance_status_report(
             .stop_instance_row(&id, None)
             .await
             .map_err(|e| e.to_string())?;
-        clear_starting(&state.instance_starting_since, &id).await;
+        clear_starting(state, &id).await;
         return Ok(());
     }
 
@@ -261,6 +313,8 @@ pub async fn apply_instance_status_report(
         if rec.response.status == InstanceStatus::Stopped {
             return Err("cannot fail a stopped instance".into());
         }
+        let lock = instance_lifecycle_mutex(state, report.instance_id.as_str()).await;
+        let _guard = lock.lock().await;
         let mut resp = rec.response;
         resp.status = InstanceStatus::Failed;
         resp.endpoints = report.endpoints.clone();
@@ -268,18 +322,25 @@ pub async fn apply_instance_status_report(
         state
             .store
             .replace_instance_guarded(
-                InstanceWriteGuard::NotStopped,
+                InstanceWriteGuard::ReportFailed,
                 InstanceRecord::new(resp),
                 None,
             )
             .await
             .map_err(|e| e.to_string())?;
         let _ = state.store.release_instance_placement(&id).await;
-        clear_starting(&state.instance_starting_since, &id).await;
+        clear_starting(state, &id).await;
         return Ok(());
     }
 
     if status == InstanceStatus::Ready {
+        let lock = instance_lifecycle_mutex(state, report.instance_id.as_str()).await;
+        let _guard = lock.lock().await;
+        let rec = state
+            .store
+            .get_instance(&id)
+            .await
+            .map_err(|e| e.to_string())?;
         if matches!(
             rec.response.status,
             InstanceStatus::Failed | InstanceStatus::Stopped
@@ -287,18 +348,6 @@ pub async fn apply_instance_status_report(
             return Err(format!(
                 "cannot mark {} ready from status {:?} without a new placement",
                 report.instance_id, rec.response.status
-            ));
-        }
-        if !matches!(
-            rec.response.status,
-            InstanceStatus::Starting
-                | InstanceStatus::Scheduling
-                | InstanceStatus::Pending
-                | InstanceStatus::Ready
-        ) {
-            return Err(format!(
-                "unexpected ready transition from {:?}",
-                rec.response.status
             ));
         }
         let prev_status = rec.response.status.clone();
@@ -319,13 +368,13 @@ pub async fn apply_instance_status_report(
         state
             .store
             .replace_instance_guarded(
-                InstanceWriteGuard::NotStopped,
+                InstanceWriteGuard::ReportReady,
                 InstanceRecord::new(resp),
                 event,
             )
             .await
             .map_err(|e| e.to_string())?;
-        clear_starting(&state.instance_starting_since, &id).await;
+        clear_starting(state, &id).await;
         return Ok(());
     }
 
@@ -367,6 +416,8 @@ fn parse_report_status(raw: &str) -> Result<InstanceStatus, String> {
     }
 }
 
-pub(crate) fn new_node_command_tracker() -> Arc<NodeCommandTracker> {
-    Arc::new(NodeCommandTracker::default())
+pub(crate) fn new_node_command_tracker(
+    store: carton_store::SharedStore,
+) -> Arc<NodeCommandTracker> {
+    Arc::new(NodeCommandTracker::new(store))
 }

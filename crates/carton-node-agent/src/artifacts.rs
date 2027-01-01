@@ -27,22 +27,54 @@ pub async fn resolve_boot_for_command(
     let root = fetch_artifact(&client, base, node_token, &root_id).await?;
     let kernel = fetch_artifact(&client, base, node_token, &kernel_id).await?;
     let cache = PathBuf::from(&cfg.network.artifact_cache_dir);
-    let root_artifact = root.clone();
-    let root_path = tokio::task::spawn_blocking(move || {
-        carton_artifact::ensure_cached(&cache, &root_artifact).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    let cache = PathBuf::from(&cfg.network.artifact_cache_dir);
-    let kernel_path = tokio::task::spawn_blocking(move || {
-        carton_artifact::ensure_cached(&cache, &kernel).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let root_path = ensure_cached_artifact(&client, base, node_token, &cache, &root).await?;
+    let kernel_path = ensure_cached_artifact(&client, base, node_token, &cache, &kernel).await?;
     Ok(Some(BootArtifactPaths {
         kernel: kernel_path,
         rootfs: root_path,
     }))
+}
+
+async fn ensure_cached_artifact(
+    client: &Client,
+    base: &str,
+    token: &str,
+    cache: &std::path::Path,
+    artifact: &ArtifactResponse,
+) -> Result<PathBuf, String> {
+    let cache_owned = cache.to_path_buf();
+    let artifact_owned = artifact.clone();
+    if let Ok(path) = tokio::task::spawn_blocking(move || {
+        carton_artifact::ensure_cached(&cache_owned, &artifact_owned)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        return Ok(path);
+    }
+    let url = format!("{base}/v1/artifacts/{}/blob", artifact.id);
+    let resp = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "artifact blob GET {} status {}",
+            artifact.id,
+            resp.status()
+        ));
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let cache = cache.to_path_buf();
+    let artifact = artifact.clone();
+    tokio::task::spawn_blocking(move || {
+        carton_artifact::ensure_cached_from_blob_bytes(&cache, &artifact, &bytes)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 async fn fetch_artifact(

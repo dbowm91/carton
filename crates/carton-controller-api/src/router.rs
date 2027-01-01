@@ -31,7 +31,7 @@ use crate::node::{
         clear_starting, dispatch_delete_instance, dispatch_start_instance, dispatch_stop_instance,
         instance_dispatched_to_node, mark_starting, new_command_id, node_id_dispatches_commands,
     },
-    NodeInstanceIntent,
+    NodeInstanceIntent, QueuedIntent,
 };
 use crate::node_token::{generate_node_token, token_fingerprint, token_matches_enrolled};
 use crate::state::ControllerState;
@@ -288,7 +288,7 @@ async fn get_artifact(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<ArtifactResponse>, StatusCode> {
-    require_auth(State(state.clone()), &headers).await?;
+    require_operator_or_node_token(&state, &headers).await?;
     let id = ArtifactId::parse(&id).ok_or(StatusCode::BAD_REQUEST)?;
     let rec = state
         .store
@@ -360,7 +360,7 @@ async fn create_instance(
             let _ = state.store.release_instance_placement(&id).await;
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
-        mark_starting(&state.instance_starting_since, &id).await;
+        mark_starting(&state, &id).await;
         match dispatch_start_instance(&state, &node_id, &id, &body).await {
             Ok(()) => return Ok(Json(resp)),
             Err(e) => {
@@ -375,7 +375,7 @@ async fn create_instance(
                     )
                     .await;
                 let _ = state.store.release_instance_placement(&id).await;
-                clear_starting(&state.instance_starting_since, &id).await;
+                clear_starting(&state, &id).await;
                 return Ok(Json(resp));
             }
         }
@@ -496,9 +496,23 @@ async fn stop_instance(
                 .node_commands
                 .register_dispatch(command_id.clone(), node_id, &id, NodeInstanceIntent::Stop)
                 .await;
-            dispatch_stop_instance(&state, node_id, &id, &command_id)
+            if dispatch_stop_instance(&state, node_id, &id, &command_id)
                 .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                .is_err()
+            {
+                state
+                    .node_commands
+                    .requeue_after_dispatch_failure(
+                        node_id,
+                        QueuedIntent {
+                            instance_id: id.clone(),
+                            intent: NodeInstanceIntent::Stop,
+                            command_id: command_id.clone(),
+                        },
+                    )
+                    .await;
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
         } else {
             state
                 .node_commands
@@ -539,9 +553,23 @@ async fn delete_instance(
                 .node_commands
                 .register_dispatch(command_id.clone(), node_id, &id, NodeInstanceIntent::Delete)
                 .await;
-            dispatch_delete_instance(&state, node_id, &id, &command_id)
+            if dispatch_delete_instance(&state, node_id, &id, &command_id)
                 .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                .is_err()
+            {
+                state
+                    .node_commands
+                    .requeue_after_dispatch_failure(
+                        node_id,
+                        QueuedIntent {
+                            instance_id: id.clone(),
+                            intent: NodeInstanceIntent::Delete,
+                            command_id: command_id.clone(),
+                        },
+                    )
+                    .await;
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
         } else {
             state
                 .node_commands

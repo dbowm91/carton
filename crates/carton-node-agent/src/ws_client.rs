@@ -143,6 +143,16 @@ async fn connect_once(
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(30));
     heartbeat_tick.tick().await;
     let (reply_tx, mut reply_rx) = mpsc::channel::<NodeMessage>(32);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<NodeMessage>(32);
+    let handler_worker = handler.clone();
+    let reply_worker = reply_tx.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = cmd_rx.recv().await {
+            for reply in handler_worker.handle_controller_message(msg).await {
+                let _ = reply_worker.send(reply).await;
+            }
+        }
+    });
 
     loop {
         tokio::select! {
@@ -170,13 +180,14 @@ async fn connect_once(
                 let msg = incoming.map_err(|e| e.to_string())?;
                 if let Message::Text(text) = msg {
                     if let Ok(parsed) = parse_message(&text) {
-                        let handler = handler.clone();
-                        let reply_tx = reply_tx.clone();
-                        tokio::spawn(async move {
-                            for reply in handler.handle_controller_message(parsed).await {
-                                let _ = reply_tx.send(reply).await;
+                        match &parsed {
+                            NodeMessage::StartInstance(_)
+                            | NodeMessage::StopInstance { .. }
+                            | NodeMessage::DeleteInstance { .. } => {
+                                let _ = cmd_tx.send(parsed).await;
                             }
-                        });
+                            _ => {}
+                        }
                     }
                 } else if matches!(msg, Message::Close(_)) {
                     break;

@@ -8,6 +8,7 @@ use carton_node_protocol::{
 };
 use carton_provider::{CreateContext, ProviderJobId, ProviderRegistry};
 use carton_wire::ProviderRef;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 #[async_trait::async_trait]
@@ -23,6 +24,8 @@ pub struct NodeAgent {
     active_instances: Arc<RwLock<HashSet<String>>>,
     provider_jobs: Arc<RwLock<HashMap<String, (ProviderJobId, String)>>>,
     seen_command_ids: Arc<RwLock<HashSet<String>>>,
+    instance_ops: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
+    start_cancel: Arc<RwLock<HashMap<String, bool>>>,
 }
 
 pub struct NodeAgentHandle {
@@ -37,7 +40,22 @@ impl NodeAgent {
             active_instances: Arc::new(RwLock::new(HashSet::new())),
             provider_jobs: Arc::new(RwLock::new(HashMap::new())),
             seen_command_ids: Arc::new(RwLock::new(HashSet::new())),
+            instance_ops: Arc::new(RwLock::new(HashMap::new())),
+            start_cancel: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    fn instance_mutex(&self, instance_id: &str) -> Arc<Mutex<()>> {
+        if let Ok(read) = self.instance_ops.read() {
+            if let Some(m) = read.get(instance_id) {
+                return m.clone();
+            }
+        }
+        let mut write = self.instance_ops.write().expect("instance_ops lock");
+        write
+            .entry(instance_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     fn node_token(&self) -> Result<String, String> {
@@ -62,25 +80,39 @@ impl NodeAgent {
         &self,
         cmd: &StartInstanceCommand,
     ) -> Result<StartInstanceResult, String> {
-        if let Some((job_id, provider_type)) = self
+        let lock = self.instance_mutex(&cmd.instance_id);
+        let _guard = lock.lock().await;
+        if self
+            .start_cancel
+            .read()
+            .ok()
+            .and_then(|m| m.get(&cmd.instance_id).copied())
+            .unwrap_or(false)
+        {
+            return Err("start cancelled".into());
+        }
+        if let Some((job_id, _provider_type)) = self
             .provider_jobs
             .read()
             .ok()
             .and_then(|j| j.get(&cmd.instance_id).cloned())
         {
-            let spec = ProviderRef {
-                provider_type,
-                preferences: serde_json::Value::Null,
-            };
-            if let Ok(provider) = self.providers.get_for_spec(&spec) {
-                if let Ok(endpoints) = provider.endpoints(&job_id).await {
-                    return Ok(StartInstanceResult { endpoints });
-                }
-            }
-            return Ok(StartInstanceResult { endpoints: vec![] });
+            return Err(format!(
+                "instance {} already has provider job {}",
+                cmd.instance_id, job_id.0
+            ));
         }
         let token = self.node_token()?;
         let boot = crate::artifacts::resolve_boot_for_command(&self.cfg, &token, cmd).await?;
+        if self
+            .start_cancel
+            .read()
+            .ok()
+            .and_then(|m| m.get(&cmd.instance_id).copied())
+            .unwrap_or(false)
+        {
+            return Err("start cancelled".into());
+        }
         let spec = ProviderRef {
             provider_type: cmd.provider_type.clone(),
             preferences: serde_json::Value::Null,
@@ -106,23 +138,38 @@ impl NodeAgent {
     }
 
     async fn stop_or_delete(&self, instance_id: &str) -> Result<(), String> {
-        let removed = self
+        if let Ok(mut cancel) = self.start_cancel.write() {
+            cancel.insert(instance_id.to_string(), true);
+        }
+        let lock = self.instance_mutex(instance_id);
+        let _guard = lock.lock().await;
+        let Some((job_id, provider_type)) = self
             .provider_jobs
-            .write()
+            .read()
             .ok()
-            .and_then(|mut jobs| jobs.remove(instance_id));
+            .and_then(|jobs| jobs.get(instance_id).cloned())
+        else {
+            return Err(format!(
+                "instance {instance_id} not tracked on node; reconcile required"
+            ));
+        };
+        let spec = ProviderRef {
+            provider_type: provider_type.clone(),
+            preferences: serde_json::Value::Null,
+        };
+        let provider = self
+            .providers
+            .get_for_spec(&spec)
+            .map_err(|e| format!("provider {provider_type}: {e}"))?;
+        provider.delete(&job_id).await.map_err(|e| e.to_string())?;
+        if let Ok(mut jobs) = self.provider_jobs.write() {
+            jobs.remove(instance_id);
+        }
         if let Ok(mut active) = self.active_instances.write() {
             active.remove(instance_id);
         }
-        let Some((job_id, provider_type)) = removed else {
-            return Ok(());
-        };
-        let spec = ProviderRef {
-            provider_type,
-            preferences: serde_json::Value::Null,
-        };
-        if let Ok(provider) = self.providers.get_for_spec(&spec) {
-            let _ = provider.delete(&job_id).await;
+        if let Ok(mut cancel) = self.start_cancel.write() {
+            cancel.remove(instance_id);
         }
         Ok(())
     }
@@ -162,6 +209,9 @@ impl NodeCommandHandler for NodeAgent {
                 }
                 if let Ok(mut seen) = self.seen_command_ids.write() {
                     seen.insert(cmd.command_id.clone());
+                }
+                if let Ok(mut cancel) = self.start_cancel.write() {
+                    cancel.remove(&cmd.instance_id);
                 }
                 match self.start_instance(&cmd).await {
                     Ok(result) => {
@@ -210,14 +260,18 @@ impl NodeCommandHandler for NodeAgent {
             | NodeMessage::DeleteInstance {
                 instance_id,
                 command_id,
-            } => {
-                let ok = self.stop_or_delete(&instance_id).await.is_ok();
-                vec![NodeMessage::CommandAck(CommandAck {
+            } => match self.stop_or_delete(&instance_id).await {
+                Ok(()) => vec![NodeMessage::CommandAck(CommandAck {
                     command_id,
-                    ok,
+                    ok: true,
                     error: None,
-                })]
-            }
+                })],
+                Err(e) => vec![NodeMessage::CommandAck(CommandAck {
+                    command_id,
+                    ok: false,
+                    error: Some(e),
+                })],
+            },
             _ => vec![],
         }
     }

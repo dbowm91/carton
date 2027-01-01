@@ -227,6 +227,25 @@ impl PostgresStore {
                 "#,
                 (),
             ),
+            Some(InstanceWriteGuard::ReportReady) => (
+                r#"
+                UPDATE instances SET
+                    tenant = $2, node_id = $3, status = $4, live = $5,
+                    endpoints = $6, health = $7, labels = $8, provider_job_id = $9
+                WHERE id = $1
+                  AND status IN ('pending', 'scheduling', 'starting', 'ready')
+                "#,
+                (),
+            ),
+            Some(InstanceWriteGuard::ReportFailed) => (
+                r#"
+                UPDATE instances SET
+                    tenant = $2, node_id = $3, status = $4, live = $5,
+                    endpoints = $6, health = $7, labels = $8, provider_job_id = $9
+                WHERE id = $1 AND status NOT IN ('stopped', 'failed')
+                "#,
+                (),
+            ),
         };
         let result = sqlx::query(sql)
             .bind(i.id.as_str())
@@ -1297,6 +1316,129 @@ impl Store for PostgresStore {
             last_seen,
             token_hash,
         })
+    }
+
+    async fn upsert_node_pending_command(
+        &self,
+        row: &crate::traits::NodePendingCommandRow,
+    ) -> Result<(), StoreError> {
+        let intent = match row.intent {
+            crate::traits::NodeIntentKind::Stop => "stop",
+            crate::traits::NodeIntentKind::Delete => "delete",
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO node_pending_commands (command_id, host_id, instance_id, intent)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (command_id) DO UPDATE
+            SET host_id = EXCLUDED.host_id,
+                instance_id = EXCLUDED.instance_id,
+                intent = EXCLUDED.intent
+            "#,
+        )
+        .bind(&row.command_id)
+        .bind(&row.host_id)
+        .bind(row.instance_id.as_str())
+        .bind(intent)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn delete_node_pending_command(&self, command_id: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM node_pending_commands WHERE command_id = $1")
+            .bind(command_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn list_node_pending_commands_for_host(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<crate::traits::NodePendingCommandRow>, StoreError> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            r#"
+            SELECT command_id, host_id, instance_id, intent
+            FROM node_pending_commands WHERE host_id = $1 ORDER BY created_at
+            "#,
+        )
+        .bind(host_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        rows.into_iter()
+            .map(|(command_id, host_id, instance_id, intent)| {
+                let id = InstanceId::parse(&instance_id)
+                    .ok_or_else(|| StoreError::Internal("bad instance id in pending".into()))?;
+                let intent = match intent.as_str() {
+                    "stop" => crate::traits::NodeIntentKind::Stop,
+                    "delete" => crate::traits::NodeIntentKind::Delete,
+                    other => {
+                        return Err(StoreError::Internal(format!(
+                            "unknown pending intent {other}"
+                        )));
+                    }
+                };
+                Ok(crate::traits::NodePendingCommandRow {
+                    command_id,
+                    host_id,
+                    instance_id: id,
+                    intent,
+                })
+            })
+            .collect()
+    }
+
+    async fn mark_instance_starting(
+        &self,
+        instance_id: &InstanceId,
+        at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            r#"
+            INSERT INTO instance_starting_markers (instance_id, marked_at)
+            VALUES ($1, $2)
+            ON CONFLICT (instance_id) DO UPDATE SET marked_at = EXCLUDED.marked_at
+            "#,
+        )
+        .bind(instance_id.as_str())
+        .bind(at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn clear_instance_starting(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM instance_starting_markers WHERE instance_id = $1")
+            .bind(instance_id.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn list_instance_starting_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<(InstanceId, DateTime<Utc>)>, StoreError> {
+        let rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+            r#"
+            SELECT instance_id, marked_at FROM instance_starting_markers
+            WHERE marked_at < $1
+            "#,
+        )
+        .bind(before)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, at)| InstanceId::parse(&id).map(|parsed| (parsed, at)))
+            .collect())
     }
 
     async fn list_nodes(&self) -> Result<Vec<NodeRecord>, StoreError> {

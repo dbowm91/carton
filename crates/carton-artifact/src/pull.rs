@@ -46,9 +46,13 @@ pub fn ensure_cached(cache_dir: &Path, artifact: &ArtifactResponse) -> Result<Pa
         std::fs::copy(&src, &staging)?;
     } else if let Some(url) = artifact.source.get("https").and_then(|v| v.as_str()) {
         pull_https(url, &staging)?;
+    } else if artifact.source.get("controller").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(PullError::Validation(
+            "controller artifact requires blob download fetch".into(),
+        ));
     } else {
         return Err(PullError::Validation(
-            "artifact source missing file or https".into(),
+            "artifact source missing file, https, or controller blob".into(),
         ));
     }
 
@@ -72,6 +76,34 @@ fn verify_file(path: &Path, digest: &str) -> Result<(), PullError> {
         )));
     }
     Ok(())
+}
+
+pub fn write_verified_blob(dest: &Path, digest: &str, bytes: &[u8]) -> Result<(), PullError> {
+    std::fs::write(dest, bytes)?;
+    verify_file(dest, digest)?;
+    Ok(())
+}
+
+/// Cache artifact bytes fetched from the controller `/blob` endpoint (verified digest).
+pub fn ensure_cached_from_blob_bytes(
+    cache_dir: &Path,
+    artifact: &ArtifactResponse,
+    bytes: &[u8],
+) -> Result<PathBuf, PullError> {
+    std::fs::create_dir_all(cache_dir)?;
+    let digest_key = digest_hex_key(&artifact.digest)?;
+    let dest = cache_dir.join(&digest_key);
+    if dest.is_file() {
+        verify_file(&dest, &artifact.digest)?;
+        return Ok(dest);
+    }
+    let staging = cache_dir.join(format!(
+        "{digest_key}.{}.partial",
+        uuid::Uuid::new_v4().as_simple()
+    ));
+    write_verified_blob(&staging, &artifact.digest, bytes)?;
+    std::fs::rename(&staging, &dest)?;
+    Ok(dest)
 }
 
 fn pull_https(url: &str, dest: &Path) -> Result<(), PullError> {
