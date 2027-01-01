@@ -36,7 +36,7 @@ Jailer is selected via `node.toml` (`provider.use_jailer = true`). Set `provider
 
 Firecracker API sockets live under the jailer chroot (`jailer_chroot_base`); the provider connects on the host at `/srv/jailer/firecracker/<id>/root/run/firecracker.socket`.
 
-When a guest exits unexpectedly, `local-firecracker` `Provider::status` detects the exited jailer/Firecracker child, reaps host resources (tap, lease, jail tree), and reports failure instead of leaving the job stuck as ready.
+When a guest exits unexpectedly, `local-firecracker` `Provider::status` detects the exited child and reports failure. Host cleanup is attempted only for verified reservations; refused or incomplete cleanup is reported as a failure, not successful teardown. See [reservation and teardown limitations](../../architecture/provider_plugin.md#local-firecracker-reservation-and-teardown) before upgrading or recovering interrupted instances.
 
 ## `carton-bridge.service` (example)
 

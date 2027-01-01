@@ -13,16 +13,47 @@ pub enum NetError {
 
 const IFNAMSIZ: usize = 15;
 
-pub fn ensure_tap(bridge: &str, tap: &str) -> Result<(), NetError> {
+pub fn validate_new_tap(bridge: &str, tap: &str) -> Result<(), NetError> {
+    validate_new_tap_with(bridge, tap, tap_exists)
+}
+
+fn validate_new_tap_with(
+    bridge: &str,
+    tap: &str,
+    present: impl Fn(&str) -> Result<bool, NetError>,
+) -> Result<(), NetError> {
     validate_ifname(tap)?;
-    if !bridge_up(bridge)? {
+    if !present(bridge)? {
         return Err(NetError::Other(format!(
             "bridge {bridge} is not present; create it before spawning VMs"
         )));
     }
-    if !tap_exists(tap)? {
-        run_cmd("ip", &["tuntap", "add", "dev", tap, "mode", "tap"])?;
+    if present(tap)? {
+        return Err(NetError::Other("refusing existing TAP".into()));
     }
+    Ok(())
+}
+
+/// Create a new TAP, refusing any already present interface. Configure only
+/// after the caller has recorded successful acquisition. The per-TAP durable
+/// reservation coordinates Carton attempts sharing the same state directory.
+pub fn create_tap(bridge: &str, tap: &str) -> Result<(), NetError> {
+    create_tap_with(bridge, tap, tap_exists, || {
+        run_cmd("ip", &["tuntap", "add", "dev", tap, "mode", "tap"])
+    })
+}
+
+fn create_tap_with(
+    bridge: &str,
+    tap: &str,
+    present: impl Fn(&str) -> Result<bool, NetError>,
+    create: impl FnOnce() -> Result<(), NetError>,
+) -> Result<(), NetError> {
+    validate_new_tap_with(bridge, tap, present)?;
+    create()
+}
+
+pub fn configure_tap(bridge: &str, tap: &str) -> Result<(), NetError> {
     run_cmd("ip", &["link", "set", tap, "up"])?;
     run_cmd("ip", &["link", "set", tap, "master", bridge])?;
     Ok(())
@@ -30,7 +61,7 @@ pub fn ensure_tap(bridge: &str, tap: &str) -> Result<(), NetError> {
 
 pub fn delete_tap(tap: &str) -> Result<(), NetError> {
     if tap_exists(tap)? {
-        let _ = run_cmd("ip", &["link", "del", tap]);
+        run_cmd("ip", &["link", "del", tap])?;
     }
     Ok(())
 }
@@ -129,18 +160,14 @@ pub fn guest_mac(vm_id: &str) -> String {
 }
 
 fn tap_exists(tap: &str) -> Result<bool, NetError> {
-    Ok(PathExists::check(&format!("/sys/class/net/{tap}")))
+    path_present(&format!("/sys/class/net/{tap}"))
 }
 
-fn bridge_up(bridge: &str) -> Result<bool, NetError> {
-    Ok(PathExists::check(&format!("/sys/class/net/{bridge}")))
-}
-
-struct PathExists;
-
-impl PathExists {
-    fn check(path: &str) -> bool {
-        std::path::Path::new(path).exists()
+fn path_present(path: &str) -> Result<bool, NetError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(NetError::Other(format!("inspect interface: {e}"))),
     }
 }
 
@@ -170,6 +197,29 @@ mod tests {
         let name = tap_name_for_vm("inst_very_long_instance_id_0123456789abcdef");
         assert!(name.len() < IFNAMSIZ);
         assert!(name.starts_with("tap-"));
+    }
+
+    #[test]
+    fn create_tap_refuses_present_or_uncertain_interface_without_command() {
+        let bridge = "carton0";
+        let tap = "tap-1234abcd";
+        for present in [true, false] {
+            let result = create_tap_with(
+                bridge,
+                tap,
+                |name| Ok(name == bridge && present || name == tap),
+                || panic!("existing or missing bridge must not create TAP"),
+            );
+            assert!(result.is_err());
+        }
+        assert!(create_tap_with(
+            bridge,
+            tap,
+            |_| Err(NetError::Other("synthetic stat failure".into())),
+            || panic!("uncertain interface must not create TAP")
+        )
+        .is_err());
+        assert!(create_tap_with(bridge, tap, |name| Ok(name == bridge), || Ok(())).is_ok());
     }
 
     #[test]
