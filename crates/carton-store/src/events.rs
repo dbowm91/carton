@@ -37,6 +37,7 @@ impl EventRetention {
 pub fn event_age(event: &CartonEvent) -> Duration {
     let at = match event {
         CartonEvent::InstanceReady { at, .. }
+        | CartonEvent::InstanceFailed { at, .. }
         | CartonEvent::InstanceDeleted { at, .. }
         | CartonEvent::InstanceLive { at, .. }
         | CartonEvent::BinderApplyFailed { at, .. }

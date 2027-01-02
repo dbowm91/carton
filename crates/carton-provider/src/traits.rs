@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use carton_wire::{Endpoint, ProviderRef};
+use carton_wire::{Endpoint, InstanceFailure, ProviderRef};
 
 use crate::context::{CreateContext, PlacementHint, ProviderJobId};
 use crate::ProviderRefKind;
@@ -15,6 +15,8 @@ pub enum ProviderError {
     NotImplemented(String),
     #[error("internal: {0}")]
     Internal(String),
+    #[error("instance start failed: {0:?}")]
+    StartFailure(InstanceFailure),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

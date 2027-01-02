@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use carton_wire::{Endpoint, InstanceResources};
+use carton_wire::{Endpoint, InstanceFailure, InstanceResources};
 
 /// JSON envelope on the node ↔ controller WebSocket (`type` discriminator).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +74,8 @@ pub struct InstanceStatusReport {
     pub endpoints: Vec<Endpoint>,
     pub provider_job_id: Option<String>,
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<InstanceFailure>,
     /// `vm_exit` for provider exit polling reports; omit for normal lifecycle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_kind: Option<String>,

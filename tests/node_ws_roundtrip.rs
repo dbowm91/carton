@@ -151,6 +151,7 @@ async fn websocket_applies_instance_status_report() {
         endpoints: vec![],
         provider_job_id: Some("job".into()),
         message: None,
+        failure: None,
         report_kind: None,
     });
     let ws_url = format!("ws://{addr}/v1/node/connect");

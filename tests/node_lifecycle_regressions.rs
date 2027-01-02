@@ -60,6 +60,7 @@ async fn status_report_marks_starting_ready() {
             endpoints: vec![],
             provider_job_id: Some("job".into()),
             message: None,
+            failure: None,
             report_kind: None,
         },
     )
@@ -110,6 +111,7 @@ async fn status_report_ready_rejected_after_failed() {
             endpoints: vec![],
             provider_job_id: None,
             message: None,
+            failure: None,
             report_kind: None,
         },
     )
@@ -285,6 +287,7 @@ async fn failed_report_rejected_for_ready_instance() {
             endpoints: vec![],
             provider_job_id: None,
             message: Some("late start error".into()),
+            failure: None,
             report_kind: None,
         },
     )
@@ -343,6 +346,7 @@ async fn failed_report_queued_then_status_shifts(
                 endpoints: vec![],
                 provider_job_id: None,
                 message: Some("late start error".into()),
+                failure: None,
                 report_kind: None,
             },
         )
