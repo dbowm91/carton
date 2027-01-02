@@ -4,7 +4,7 @@ use carton_core::{InstanceId, RunId, SessionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use carton_wire::Endpoint;
+use carton_wire::{Endpoint, InstanceFailure};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -13,6 +13,11 @@ pub enum CartonEvent {
         instance_id: InstanceId,
         endpoints: Vec<Endpoint>,
         labels: BTreeMap<String, String>,
+        at: DateTime<Utc>,
+    },
+    InstanceFailed {
+        instance_id: InstanceId,
+        failure: InstanceFailure,
         at: DateTime<Utc>,
     },
     InstanceDeleted {
@@ -46,6 +51,7 @@ impl CartonEvent {
     pub fn sse_name(&self) -> &'static str {
         match self {
             Self::InstanceReady { .. } => "instance.ready",
+            Self::InstanceFailed { .. } => "instance.failed",
             Self::InstanceDeleted { .. } => "instance.deleted",
             Self::InstanceLive { .. } => "instance.live",
             Self::BinderApplyFailed { .. } => "binder.apply_failed",

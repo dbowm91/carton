@@ -6,7 +6,10 @@ use carton_core::InstanceId;
 use carton_events::CartonEvent;
 use carton_node_protocol::{CommandAck, InstanceStatusReport, NodeMessage, StartInstanceCommand};
 use carton_store::{InstanceRecord, InstanceWriteGuard};
-use carton_wire::{CreateInstanceRequest, InstanceResponse, InstanceStatus};
+use carton_wire::{
+    CreateInstanceRequest, InstanceFailure, InstanceFailureReason, InstanceFailureStage,
+    InstanceResponse, InstanceStatus,
+};
 use chrono::{DateTime, Utc};
 use tokio::sync::RwLock;
 
@@ -383,6 +386,26 @@ pub async fn apply_instance_status_report(
                 report.instance_id
             ));
         }
+        if rec.response.status == InstanceStatus::Failed {
+            // A lost acknowledgement may replay an already committed failure.
+            // Do not replace its diagnostic or append another outbox event.
+            state
+                .store
+                .release_instance_placement(&id)
+                .await
+                .map_err(|e| e.to_string())?;
+            clear_starting(state, &id).await;
+            return Ok(());
+        }
+        let failure = report
+            .failure
+            .unwrap_or_else(|| {
+                InstanceFailure::new(
+                    InstanceFailureStage::Unknown,
+                    InstanceFailureReason::Unknown,
+                )
+            })
+            .bounded_details();
         let mut resp = rec.response;
         resp.status = InstanceStatus::Failed;
         resp.endpoints = report.endpoints.clone();
@@ -392,11 +415,19 @@ pub async fn apply_instance_status_report(
             .replace_instance_guarded(
                 InstanceWriteGuard::ReportFailed,
                 InstanceRecord::new(resp),
-                None,
+                Some(CartonEvent::InstanceFailed {
+                    instance_id: id.clone(),
+                    failure,
+                    at: Utc::now(),
+                }),
             )
             .await
             .map_err(|e| e.to_string())?;
-        let _ = state.store.release_instance_placement(&id).await;
+        state
+            .store
+            .release_instance_placement(&id)
+            .await
+            .map_err(|e| e.to_string())?;
         clear_starting(state, &id).await;
         return Ok(());
     }

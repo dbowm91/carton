@@ -46,6 +46,9 @@ The provider prepares exclusive per-VM kernel and root filesystem copies before 
 
 Firecracker API sockets live under the jailer chroot (`jailer_chroot_base`); the provider connects on the host at `/srv/jailer/firecracker/<id>/root/run/firecracker.socket`.
 
+A node-reported start failure transitions the instance to `failed` and records an `instance.failed` event in the controller's existing outbox. An operator can read or replay it using authenticated `/v1/events` (including `Last-Event-ID` within retention). The receipt includes the `instance_id`, closed `failure.stage` and `failure.reason`, optional launcher exit code or signal while waiting for the API socket, and `rollback_incomplete`. It reports what the node observed, not independently verified guest readiness. For example, `boot_copy` or `api_socket_wait` distinguishes setup from later Firecracker API configuration. The receipt never includes arbitrary provider messages, paths, credentials, or child stderr; older node reports without a typed failure emit `unknown`. A redelivered terminal report does not append a duplicate receipt, and this event does not represent successful VM teardown.
+
+
 When a guest exits unexpectedly, `local-firecracker` `Provider::status` detects the exited child and reports failure. Host cleanup is attempted only for verified reservations; refused or incomplete cleanup is reported as a failure, not successful teardown. See [reservation and teardown limitations](../../architecture/provider_plugin.md#local-firecracker-reservation-and-teardown) before upgrading or recovering interrupted instances.
 
 ## `carton-bridge.service` (example)

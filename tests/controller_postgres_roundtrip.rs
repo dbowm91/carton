@@ -657,3 +657,292 @@ async fn postgres_concurrent_stop_and_delete_release_capacity() {
 
     drop_isolated_postgres(&pg).await;
 }
+
+#[tokio::test]
+async fn node_start_failure_has_one_sanitized_durable_operator_event() {
+    use carton_config::{NodeConfig, NodeWsSection, RuntimeSection};
+    use carton_controller_api::node::lifecycle::apply_instance_status_report;
+    use carton_controller_api::{build_router, ControllerState, SharedObjectStorage};
+    use carton_node_agent::{NodeAgent, NodeCommandHandler};
+    use carton_node_protocol::{
+        encode_message, parse_message, NodeMessage, RegisterNode, StartInstanceCommand,
+    };
+    use carton_object_store::FileObjectStorage;
+    use carton_provider::ProviderRegistry;
+    use carton_wire::{InstanceFailure, InstanceFailureReason, InstanceFailureStage};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let retention = EventRetention {
+        max_age: Duration::from_secs(3600),
+        max_count: 1000,
+    };
+    let Ok(pg) = open_isolated_postgres(retention.clone()).await else {
+        return;
+    };
+    let store = pg.store.clone();
+    let dir = TempDir::new().unwrap();
+    let state = ControllerState::new(
+        store.clone(),
+        Arc::new(FileObjectStorage::open(dir.path()).unwrap()) as SharedObjectStorage,
+        Arc::new(ProviderRegistry::new()),
+        "operator-key".into(),
+        "binder-key".into(),
+        false,
+        false,
+        20,
+        RuntimeSection::default(),
+        NodeWsSection::default(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let enrolled: carton_wire::EnrollNodeResponse = client
+        .post(format!("{base}/v1/nodes"))
+        .bearer_auth("operator-key")
+        .json(&serde_json::json!({ "host_id": "failure-node" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let instance_id = InstanceId::new_random();
+    store
+        .insert_instance(InstanceRecord::new(InstanceResponse {
+            id: instance_id.clone(),
+            tenant: "test-tenant".into(),
+            node_id: Some("failure-node".into()),
+            status: InstanceStatus::Starting,
+            live: false,
+            endpoints: vec![],
+            health: None,
+            labels: Default::default(),
+            provider_job_id: None,
+        }))
+        .await
+        .unwrap();
+    let (mut ws, _) = connect_async(format!("ws://{addr}/v1/node/connect"))
+        .await
+        .unwrap();
+    ws.send(Message::Text(
+        encode_message(&NodeMessage::Register(RegisterNode {
+            host_id: "failure-node".into(),
+            token: enrolled.token.clone(),
+            kvm: false,
+            vcpu_free: 1,
+            mem_mb_free: 512,
+            instances_running: 0,
+        }))
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let registration = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        parse_message(registration.to_text().unwrap()).unwrap(),
+        NodeMessage::RegisterAck { ok: true, .. }
+    ));
+
+    let mut cfg = NodeConfig::default();
+    cfg.controller.url = base.clone();
+    cfg.controller.node_token_env = format!(
+        "CARTON_TEST_FAILURE_TOKEN_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    std::env::set_var(&cfg.controller.node_token_env, &enrolled.token);
+    let env_key = cfg.controller.node_token_env.clone();
+    cfg.network.artifact_cache_dir = dir.path().join("cache").display().to_string();
+    let agent = NodeAgent::new(cfg, Arc::new(ProviderRegistry::new()));
+    let marker = "SYNTHETIC_SECRET_PATH_DO_NOT_RETAIN";
+    // Malformed artifact fails in the actual agent before provider or network I/O.
+    let reports = agent
+        .handle_controller_message(NodeMessage::StartInstance(StartInstanceCommand {
+            command_id: "failure-command".into(),
+            instance_id: instance_id.as_str().into(),
+            provider_type: "local-firecracker".into(),
+            expose_port: 8080,
+            artifact_id: marker.into(),
+            kernel_artifact_id: marker.into(),
+            resources: InstanceResources::default(),
+        }))
+        .await;
+    std::env::remove_var(env_key);
+    let expected = InstanceFailure::new(
+        InstanceFailureStage::ArtifactResolution,
+        InstanceFailureReason::OperationFailed,
+    );
+    let NodeMessage::InstanceStatusReport(mut report) = reports[0].clone() else {
+        panic!("missing failed report")
+    };
+    assert_eq!(report.status, "failed");
+    assert_eq!(report.failure, Some(expected));
+    assert!(report.message.is_none());
+    assert!(!encode_message(&reports[1]).unwrap().contains(marker));
+    assert_eq!(agent.pending_outbound_reports().await.len(), 1);
+
+    // A foreign node cannot create the failure event, even for a valid instance id.
+    assert!(
+        apply_instance_status_report(&state, "different-node", &report)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.get_instance(&instance_id).await.unwrap().status,
+        InstanceStatus::Starting
+    );
+    assert!(store.list_events_after(None, 10).await.unwrap().is_empty());
+    // Old nodes can send arbitrary text in message. Explicitly ignore it even on a typed report.
+    report.message = Some(marker.into());
+    // Unrelated or contradictory process details cannot become operator receipts.
+    let mut contradictory = expected;
+    contradictory.exit_code = Some(255);
+    contradictory.signal = Some(64);
+    report.failure = Some(contradictory);
+    for _ in 0..2 {
+        ws.send(Message::Text(
+            encode_message(&NodeMessage::InstanceStatusReport(report.clone()))
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(parse_message(ack.to_text().unwrap()).unwrap(), NodeMessage::InstanceStatusReportAck { report_id } if report_id == report.report_id)
+        );
+    }
+    agent.on_status_report_acked(&report.report_id).await;
+    assert!(agent.pending_outbound_reports().await.is_empty());
+    assert_eq!(
+        store.get_instance(&instance_id).await.unwrap().status,
+        InstanceStatus::Failed
+    );
+    let reopened = open_postgres(&pg.url, retention).await.unwrap();
+    let events = reopened.list_events_after(None, 10).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(
+        matches!(&events[0].payload, CartonEvent::InstanceFailed { instance_id: id, failure, .. } if *id == instance_id && *failure == expected)
+    );
+    assert!(!serde_json::to_string(&events[0]).unwrap().contains(marker));
+    assert_eq!(
+        client
+            .get(format!("{base}/v1/events"))
+            .bearer_auth(&enrolled.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let mut stream = client
+        .get(format!("{base}/v1/events"))
+        .bearer_auth("operator-key")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes_stream();
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut received = String::new();
+        while let Some(chunk) = stream.next().await {
+            received.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            if received.contains("event: instance.failed")
+                && received.contains("artifact_resolution")
+                && received.ends_with("\n\n")
+            {
+                return received;
+            }
+        }
+        panic!("missing persisted operator failure event")
+    })
+    .await
+    .unwrap();
+    assert!(!event.contains(marker));
+    assert!(!event.contains(&enrolled.token));
+    assert!(event.contains("operation_failed"));
+    drop(stream);
+    // An older node's message-only report is accepted as an unknown diagnostic,
+    // never as an arbitrary text receipt. Replay after the typed event cursor.
+    let legacy_id = InstanceId::new_random();
+    let mut legacy = store.get_instance(&instance_id).await.unwrap().response;
+    legacy.id = legacy_id.clone();
+    legacy.status = InstanceStatus::Starting;
+    store
+        .insert_instance(InstanceRecord::new(legacy))
+        .await
+        .unwrap();
+    let legacy_report = serde_json::json!({
+        "type": "instance_status_report", "report_id": "legacy-report",
+        "instance_id": legacy_id.as_str(), "status": "failed", "endpoints": [],
+        "provider_job_id": null, "message": marker,
+    });
+    ws.send(Message::Text(legacy_report.to_string().into()))
+        .await
+        .unwrap();
+    let ack = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(parse_message(ack.to_text().unwrap()).unwrap(), NodeMessage::InstanceStatusReportAck { report_id } if report_id == "legacy-report")
+    );
+    let legacy_events = reopened
+        .list_events_after(Some(events[0].id), 10)
+        .await
+        .unwrap();
+    assert_eq!(legacy_events.len(), 1);
+    assert!(
+        matches!(&legacy_events[0].payload, CartonEvent::InstanceFailed { instance_id: id, failure, .. } if *id == legacy_id && *failure == InstanceFailure::new(InstanceFailureStage::Unknown, InstanceFailureReason::Unknown))
+    );
+    let mut replay = client
+        .get(format!("{base}/v1/events"))
+        .bearer_auth("operator-key")
+        .header("Last-Event-ID", events[0].id)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes_stream();
+    let receipt = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut text = String::new();
+        while let Some(chunk) = replay.next().await {
+            text.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            if text.ends_with("\n\n") {
+                return text;
+            }
+        }
+        panic!("missing replayed legacy failure event")
+    })
+    .await
+    .unwrap();
+    assert!(receipt.contains("instance.failed") && receipt.contains("unknown"));
+    assert!(!receipt.contains(marker) && !receipt.contains("artifact_resolution"));
+    drop(replay);
+    ws.close(None).await.unwrap();
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    drop(reopened);
+    drop_isolated_postgres(&pg).await;
+}

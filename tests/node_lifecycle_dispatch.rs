@@ -121,6 +121,7 @@ async fn create_dispatches_start_and_report_marks_ready() {
             endpoints: vec![],
             provider_job_id: Some("job-test".into()),
             message: None,
+            failure: None,
             report_kind: None,
         },
     )

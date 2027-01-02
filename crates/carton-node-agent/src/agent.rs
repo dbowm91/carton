@@ -6,8 +6,12 @@ use carton_node_protocol::{
     CommandAck, InstanceStatusReport, NodeHeartbeat, NodeMessage, StartInstanceCommand,
     StartInstanceResult,
 };
-use carton_provider::{CreateContext, ProviderJobId, ProviderRegistry, ProviderStatus};
-use carton_wire::ProviderRef;
+use carton_provider::{
+    CreateContext, ProviderError, ProviderJobId, ProviderRegistry, ProviderStatus,
+};
+use carton_wire::{
+    InstanceFailure, InstanceFailureReason as Reason, InstanceFailureStage as Stage, ProviderRef,
+};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
@@ -124,7 +128,7 @@ impl NodeAgent {
     async fn start_instance(
         &self,
         cmd: &StartInstanceCommand,
-    ) -> Result<StartInstanceResult, String> {
+    ) -> Result<StartInstanceResult, InstanceFailure> {
         let lock = self.instance_mutex(&cmd.instance_id);
         let _guard = lock.lock().await;
         if self
@@ -133,7 +137,10 @@ impl NodeAgent {
             .ok()
             .is_some_and(|t| t.contains(&cmd.instance_id))
         {
-            return Err("instance stopped or deleted on node".into());
+            return Err(InstanceFailure::new(
+                Stage::StartCancelled,
+                Reason::Cancelled,
+            ));
         }
         if self
             .start_cancel
@@ -142,7 +149,10 @@ impl NodeAgent {
             .and_then(|m| m.get(&cmd.instance_id).copied())
             .unwrap_or(false)
         {
-            return Err("start cancelled".into());
+            return Err(InstanceFailure::new(
+                Stage::StartCancelled,
+                Reason::Cancelled,
+            ));
         }
         if self
             .provider_jobs
@@ -153,8 +163,14 @@ impl NodeAgent {
         {
             return Ok(StartInstanceResult { endpoints: vec![] });
         }
-        let token = self.node_token()?;
-        let boot = crate::artifacts::resolve_boot_for_command(&self.cfg, &token, cmd).await?;
+        let token = self
+            .node_token()
+            .map_err(|_| InstanceFailure::new(Stage::NodeCredential, Reason::Unavailable))?;
+        let boot = crate::artifacts::resolve_boot_for_command(&self.cfg, &token, cmd)
+            .await
+            .map_err(|_| {
+                InstanceFailure::new(Stage::ArtifactResolution, Reason::OperationFailed)
+            })?;
         if self
             .start_cancel
             .read()
@@ -162,7 +178,10 @@ impl NodeAgent {
             .and_then(|m| m.get(&cmd.instance_id).copied())
             .unwrap_or(false)
         {
-            return Err("start cancelled".into());
+            return Err(InstanceFailure::new(
+                Stage::StartCancelled,
+                Reason::Cancelled,
+            ));
         }
         if self
             .provider_jobs
@@ -180,7 +199,7 @@ impl NodeAgent {
         let provider = self
             .providers
             .get_for_spec(&spec)
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| InstanceFailure::new(Stage::ProviderLookup, Reason::Unavailable))?;
         let ctx = CreateContext {
             tenant: "node".into(),
             name: cmd.instance_id.clone(),
@@ -190,7 +209,21 @@ impl NodeAgent {
             resources: cmd.resources.clone(),
             boot,
         };
-        let (job, endpoints) = provider.create(ctx).await.map_err(|e| e.to_string())?;
+        let (job, endpoints) = provider.create(ctx).await.map_err(|e| match e {
+            ProviderError::StartFailure(failure) => failure,
+            ProviderError::Validation(_) => {
+                InstanceFailure::new(Stage::ProviderValidation, Reason::InvalidInput)
+            }
+            ProviderError::KvmUnavailable(_) => {
+                InstanceFailure::new(Stage::ProviderValidation, Reason::Unavailable)
+            }
+            ProviderError::NotImplemented(_) => {
+                InstanceFailure::new(Stage::ProviderValidation, Reason::Unsupported)
+            }
+            ProviderError::Internal(_) => {
+                InstanceFailure::new(Stage::ProviderCreate, Reason::OperationFailed)
+            }
+        })?;
         if let Ok(mut jobs) = self.provider_jobs.write() {
             jobs.insert(cmd.instance_id.clone(), (job.id, cmd.provider_type.clone()));
         }
@@ -325,6 +358,7 @@ impl NodeCommandHandler for NodeAgent {
                                         j.get(&cmd.instance_id).map(|(id, _)| id.0.clone())
                                     }),
                                     message: None,
+                                    failure: None,
                                     report_kind: None,
                                 },
                                 false,
@@ -358,7 +392,8 @@ impl NodeCommandHandler for NodeAgent {
                                     status: "failed".into(),
                                     endpoints: vec![],
                                     provider_job_id: None,
-                                    message: Some(e.clone()),
+                                    message: None,
+                                    failure: Some(e),
                                     report_kind: None,
                                 },
                                 false,
@@ -366,7 +401,7 @@ impl NodeCommandHandler for NodeAgent {
                             NodeMessage::CommandAck(CommandAck {
                                 command_id: cmd.command_id,
                                 ok: false,
-                                error: Some(e),
+                                error: Some("instance start failed".into()),
                             }),
                         ]
                     }
@@ -446,7 +481,7 @@ impl NodeCommandHandler for NodeAgent {
             let Ok(status) = provider.status(&job_id).await else {
                 continue;
             };
-            let ProviderStatus::Failed(reason) = status else {
+            let ProviderStatus::Failed(_) = status else {
                 continue;
             };
             out.push(self.queue_outbound_report(
@@ -456,7 +491,8 @@ impl NodeCommandHandler for NodeAgent {
                     status: "failed".into(),
                     endpoints: vec![],
                     provider_job_id: Some(job_id.0),
-                    message: Some(reason),
+                    message: None,
+                    failure: Some(InstanceFailure::new(Stage::VmExit, Reason::OperationFailed)),
                     report_kind: Some("vm_exit".into()),
                 },
                 true,
@@ -515,6 +551,7 @@ mod tests {
                 endpoints: vec![],
                 provider_job_id: Some("job-1".into()),
                 message: None,
+                failure: None,
                 report_kind: None,
             },
             false,
@@ -527,6 +564,7 @@ mod tests {
                 endpoints: vec![],
                 provider_job_id: Some("job-2".into()),
                 message: Some("exited".into()),
+                failure: None,
                 report_kind: Some("vm_exit".into()),
             },
             true,
@@ -562,6 +600,7 @@ mod tests {
                 endpoints: vec![],
                 provider_job_id: Some("job-exit".into()),
                 message: Some("exited".into()),
+                failure: None,
                 report_kind: Some("vm_exit".into()),
             },
             true,

@@ -8,7 +8,9 @@ use carton_provider::{
     AsyncJob, CreateContext, PlacementHint, Provider, ProviderError, ProviderJobId,
     ProviderRefKind, ProviderStatus,
 };
-use carton_wire::{Endpoint, ProviderRef};
+use carton_wire::{
+    Endpoint, InstanceFailure, InstanceFailureReason, InstanceFailureStage, ProviderRef,
+};
 
 use crate::kvm;
 use crate::ownership::jail_id_for_vm;
@@ -111,10 +113,15 @@ impl Provider for FirecrackerProvider {
                 mem_mib,
                 expose_port,
             )
-            .map_err(|e| ProviderError::Internal(e.to_string()))
+            .map_err(|e| ProviderError::StartFailure(e.failure()))
         })
         .await
-        .map_err(|e| ProviderError::Internal(e.to_string()))??;
+        .map_err(|_| {
+            ProviderError::StartFailure(InstanceFailure::new(
+                InstanceFailureStage::ProviderWorker,
+                InstanceFailureReason::OperationFailed,
+            ))
+        })??;
 
         let endpoints = running.endpoints.clone();
         let job = ProviderJobId(running.job_id.clone());

@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 use carton_config::RuntimeSection;
-use carton_wire::{Endpoint, EndpointScope};
+use carton_wire::{
+    Endpoint, EndpointScope, InstanceFailure, InstanceFailureReason as Reason,
+    InstanceFailureStage as Stage,
+};
 
 use crate::fc_api::FirecrackerClient;
 use crate::ipam::{gateway_addr, IpPool};
@@ -20,6 +23,66 @@ pub enum VmError {
     Api(#[from] crate::fc_api::FcApiError),
     #[error("{0}")]
     Spawn(String),
+    #[error("{source}")]
+    Start {
+        failure: InstanceFailure,
+        #[source]
+        source: Box<VmError>,
+    },
+}
+
+impl VmError {
+    fn at_stage(self, stage: Stage) -> Self {
+        self.with_failure(InstanceFailure::new(stage, Reason::OperationFailed))
+    }
+
+    fn with_failure(self, failure: InstanceFailure) -> Self {
+        Self::Start {
+            failure,
+            source: Box::new(self),
+        }
+    }
+
+    pub(crate) fn failure(&self) -> InstanceFailure {
+        match self {
+            Self::Start { failure, .. } => *failure,
+            _ => InstanceFailure::new(Stage::Unknown, Reason::OperationFailed),
+        }
+    }
+}
+
+fn stage<E: Into<VmError>>(stage: Stage) -> impl FnOnce(E) -> VmError {
+    move |error| error.into().at_stage(stage)
+}
+
+/// Observe only the owned child status; never retain stderr or a command line.
+fn wait_for_api_socket(child: &mut Child, socket: &Path) -> Result<(), VmError> {
+    for _ in 0..100 {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| spawn_io("poll launcher", e).at_stage(Stage::ApiSocketWait))?
+        {
+            let mut failure = InstanceFailure::new(Stage::ApiSocketWait, Reason::ProcessExited);
+            failure.exit_code = status.code().and_then(|code| u8::try_from(code).ok());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                failure.signal = status.signal().and_then(|signal| u8::try_from(signal).ok());
+            }
+            return Err(VmError::Spawn(
+                "firecracker launcher exited before API socket appeared".into(),
+            )
+            .with_failure(failure));
+        }
+        if socket.exists() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Err(
+        VmError::Spawn("firecracker api socket did not appear".into())
+            .with_failure(InstanceFailure::new(Stage::ApiSocketWait, Reason::Timeout)),
+    )
 }
 
 #[derive(Debug)]
@@ -239,9 +302,10 @@ pub fn spawn_vm(
     mem_mib: u32,
     expose_port: u16,
 ) -> Result<RunningVm, VmError> {
-    let gateway = gateway_addr(&runtime.overlay_cidr)?;
+    let gateway = gateway_addr(&runtime.overlay_cidr).map_err(stage(Stage::IpAllocation))?;
     let prefix = ip_pool.prefix_bits();
-    let (reservation, jail_id, tap) = SpawnReservation::acquire(runtime, vm_id)?;
+    let (reservation, jail_id, tap) =
+        SpawnReservation::acquire(runtime, vm_id).map_err(stage(Stage::VmOwnership))?;
     let vm_dir = &reservation.vm_dir;
     let mut guest_ip = None;
     let mut tap_created = false;
@@ -250,48 +314,51 @@ pub fn spawn_vm(
 
     let result: Result<(), VmError> = (|| {
         let (kernel_arg, rootfs_arg) = if runtime.use_jailer {
-            copy_jail_boot_artifacts(runtime, &reservation, kernel, rootfs)?
+            copy_jail_boot_artifacts(runtime, &reservation, kernel, rootfs)
+                .map_err(stage(Stage::BootCopy))?
         } else {
             (kernel.to_path_buf(), rootfs.to_path_buf())
         };
-        net::validate_new_tap(&runtime.bridge_name, &tap)?;
-        ensure_nat_egress(&runtime.overlay_cidr)?;
-        let ip = ip_pool.allocate()?;
+        net::validate_new_tap(&runtime.bridge_name, &tap).map_err(stage(Stage::TapValidation))?;
+        ensure_nat_egress(&runtime.overlay_cidr).map_err(stage(Stage::NatSetup))?;
+        let ip = ip_pool.allocate().map_err(stage(Stage::IpAllocation))?;
         guest_ip = Some(ip);
-        reservation.bind_lease(ip)?;
-        net::create_tap(&runtime.bridge_name, &tap)?;
+        reservation
+            .bind_lease(ip)
+            .map_err(stage(Stage::LeaseBinding))?;
+        net::create_tap(&runtime.bridge_name, &tap).map_err(stage(Stage::TapCreate))?;
         tap_created = true;
-        net::configure_tap(&runtime.bridge_name, &tap)?;
+        net::configure_tap(&runtime.bridge_name, &tap).map_err(stage(Stage::TapConfigure))?;
 
         if runtime.use_jailer {
-            let (c, sock) = spawn_jailer(runtime, &jail_id)?;
+            let (c, sock) = spawn_jailer(runtime, &jail_id).map_err(stage(Stage::Launcher))?;
             child = Some(c);
             api_socket = sock;
         } else {
             api_socket = vm_dir.join("firecracker.sock");
-            child = Some(spawn_plain_firecracker(runtime, &api_socket)?);
+            child = Some(
+                spawn_plain_firecracker(runtime, &api_socket).map_err(stage(Stage::Launcher))?,
+            );
         }
 
-        for _ in 0..100 {
-            if api_socket.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if !api_socket.exists() {
-            return Err(VmError::Spawn(
-                "firecracker api socket did not appear".into(),
-            ));
-        }
+        wait_for_api_socket(child.as_mut().expect("child started"), &api_socket)?;
 
         let client = FirecrackerClient::new(&api_socket);
-        client.configure_machine(vcpu, mem_mib)?;
+        client
+            .configure_machine(vcpu, mem_mib)
+            .map_err(stage(Stage::MachineConfig))?;
         let boot_args = static_ip_boot_arg(ip, gateway, prefix);
-        client.set_boot_source(&kernel_arg, &boot_args)?;
-        client.attach_rootfs(&rootfs_arg)?;
+        client
+            .set_boot_source(&kernel_arg, &boot_args)
+            .map_err(stage(Stage::BootSource))?;
+        client
+            .attach_rootfs(&rootfs_arg)
+            .map_err(stage(Stage::RootfsAttach))?;
         let mac = net::guest_mac(vm_id);
-        client.attach_tap(&tap, &mac)?;
-        client.start()?;
+        client
+            .attach_tap(&tap, &mac)
+            .map_err(stage(Stage::NetworkAttach))?;
+        client.start().map_err(stage(Stage::VmStart))?;
         Ok(())
     })();
 
@@ -305,9 +372,12 @@ pub fn spawn_vm(
             child.as_mut(),
             net::delete_tap,
         ) {
-            return Err(VmError::Spawn(format!(
-                "{err}; rollback incomplete: {cleanup}"
-            )));
+            let mut failure = err.failure();
+            failure.rollback_incomplete = true;
+            return Err(
+                VmError::Spawn(format!("{err}; rollback incomplete: {cleanup}"))
+                    .with_failure(failure),
+            );
         }
         return Err(err);
     }
@@ -565,6 +635,10 @@ mod tests {
         let error =
             spawn_vm(&runtime, &pool, "badsource", &kernel, &link, 1, 512, 8080).unwrap_err();
         assert!(error.to_string().contains("open boot artifact"), "{error}");
+        assert_eq!(
+            error.failure(),
+            InstanceFailure::new(Stage::BootCopy, Reason::OperationFailed)
+        );
         assert!(!runtime.state_dir.join("vms/badsource").exists());
         assert!(!runtime
             .state_dir
@@ -795,6 +869,59 @@ mod tests {
         assert_ne!(pool.allocate().unwrap(), ip);
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn invalid_spawn_ownership_reports_stage_before_host_acquisition() {
+        let dir = TempDir::new().unwrap();
+        let runtime = fixture_runtime(&dir, false);
+        let leases = dir.path().join("leases.json");
+        let pool = IpPool::open("10.42.0.0/24", &leases).unwrap();
+        let err = spawn_vm(
+            &runtime,
+            &pool,
+            "invalid/id",
+            &dir.path().join("unused-kernel"),
+            &dir.path().join("unused-rootfs"),
+            1,
+            512,
+            8080,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.failure(),
+            InstanceFailure::new(Stage::VmOwnership, Reason::OperationFailed)
+        );
+        assert!(!leases.exists());
+        assert!(!runtime.state_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_exit_before_owned_socket_has_bounded_diagnostic() {
+        let dir = TempDir::new().unwrap();
+        for (script, code, signal) in [
+            ("exit 17", Some(17), None),
+            ("kill -TERM $$", None, Some(15)),
+        ] {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let failure = wait_for_api_socket(&mut child, &dir.path().join("unused.sock"))
+                .unwrap_err()
+                .failure();
+            assert_eq!(failure.stage, Stage::ApiSocketWait);
+            assert_eq!(failure.reason, Reason::ProcessExited);
+            assert_eq!(failure.exit_code, code);
+            assert_eq!(failure.signal, signal);
+            assert!(!failure.rollback_incomplete);
+            stop_owned_child(&mut child).unwrap();
+            assert!(child.try_wait().unwrap().is_some());
+        }
     }
 
     #[test]
